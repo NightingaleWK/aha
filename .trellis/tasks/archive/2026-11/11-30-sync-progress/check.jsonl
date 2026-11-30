@@ -1,0 +1,7 @@
+{"file":".trellis/spec/backend/codex-native-source-contract.md","reason":"原生来源、游标、证据与事务"}
+{"file":".trellis/spec/backend/usage-evidence-contract.md","reason":"核算、去重、事务及既有材料"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"隔离单元、HTTP 及原生验收"}
+{"file":".trellis/spec/frontend/local-web-contract.md","reason":"同步作业和本机 HTTP"}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"面板、状态反馈与键盘"}
+{"file":".trellis/spec/frontend/state-management.md","reason":"取消、任务代际及预览失效"}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"跨层数据流和事务核对"}
