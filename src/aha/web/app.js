@@ -144,11 +144,19 @@ function syncActions() {
     AhaForms.sync(); timeRange.setDisabled(true); revisionTimeRange.setDisabled(true);
     return;
   }
-  $("load-default").disabled = !state.ledger || state.syncBusy || Boolean(state.sourceSave);
+  const start = $("load-default");
+  const stop = $("cancel-sync");
+  const focused = document.activeElement;
   const cancellable = state.syncBusy && state.sync?.status === "running" && Boolean(state.sync.id);
-  $("cancel-sync").hidden = !cancellable;
-  $("cancel-sync").disabled = !cancellable || state.syncCancelling;
-  $("cancel-sync").textContent = state.syncCancelling ? "正在取消…" : "取消同步";
+  start.hidden = cancellable;
+  start.disabled = !state.ledger || state.syncBusy || Boolean(state.sourceSave);
+  stop.hidden = !cancellable;
+  stop.disabled = !cancellable || state.syncCancelling;
+  stop.textContent = state.syncCancelling ? "正在停止…" : "停止同步";
+  if ((focused === start || focused === stop) && focused.disabled) {
+    const next = !start.disabled ? start : !stop.disabled ? stop : $("sync-details").querySelector("summary");
+    next?.focus({preventScroll: true});
+  }
   syncSourceSettings();
   $("analyze").disabled = state.busy || !state.ledger;
   $("view-details").disabled = state.busy || !state.analysis;
@@ -278,7 +286,9 @@ const sourceIssueLabels = {
   file_changed_or_unavailable: "日志正在变化或不可读",
   incomplete_tail: "日志末尾尚未写完",
   scan_limit: "达到本次读取上限",
+  scan_stalled: "读取进度停滞",
   inventory_limit: "达到文件列举上限",
+  inventory_timeout: "清点日志超时",
   line_limit: "单条日志过长",
   invalid_archive: "归档无法解压",
   archive_expansion_limit: "达到归档读取上限",
@@ -323,6 +333,126 @@ function updateSources(sources) {
     state.syncGeneration += 1;
   }
 }
+function syncProgressSize(read, total) {
+  for (const [unit, scale] of [["GiB", 1024 ** 3], ["MiB", 1024 ** 2], ["KiB", 1024], ["B", 1]]) {
+    if (total < scale && scale > 1) continue;
+    const format = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 1});
+    return `${format.format(read / scale)} / ${format.format(total / scale)} ${unit}`;
+  }
+}
+const syncProgressStages = {inventory: "清点中", reading: "读取中", committing: "入账中"};
+const incompleteSources = new Set(["partial", "unavailable", "failed"]);
+function sourceStatusText(source, status = source.status) {
+  if (status === "running" && syncProgressStages[source.progress?.phase]) return syncProgressStages[source.progress.phase];
+  return sourceStates[status] || "状态未知";
+}
+function syncProgressCopy(phase, source, progress, compact, failure) {
+  const name = sourceNames[source?.kind];
+  const batch = progress?.batch;
+  switch (phase) {
+    case "inventory":
+      return name ? ["正在清点日志", `正在确定 ${name} 本次需要读取的日志范围。`]
+        : ["正在准备同步", "已入账的用量仍可查询。"];
+    case "reading":
+      return [`正在读取 ${name} 日志`, batch > 1
+        ? `第 ${counts(batch - 1)} 批已入账，正在自动读取第 ${counts(batch)} 批。`
+        : "这一批入账后会自动读取剩余日志。"];
+    case "committing":
+      return ["正在核对并入账", progress.read_bytes === progress.total_bytes && progress.total_bytes > 0
+        ? `${name} 本次范围内的日志已读完，正在保存用量明细。`
+        : `正在保存 ${name} 本批用量及读取进度。`];
+    case "complete":
+      return compact ? ["同步完成，无新增用量", ""] : ["同步完成", "本次范围内的日志已全部处理。"];
+    case "paused":
+      return ["同步已停止", "继续同步时从已保存的位置接着读。"];
+    case "blocked": {
+      const issues = sourceIssueSummary(source?.result?.issues);
+      const reason = source?.message || (!issues && failure?.reason);
+      const detail = [reason, issues && `${issues}。`, failure?.context].filter(Boolean).join(" ");
+      if (detail) {
+        return [name ? `${name} 同步未完成` : "同步未完成", detail];
+      }
+      return ["本次同步需要核对", "可在“台账设置”中的“数据核对”查看待核对记录。"];
+    }
+  }
+}
+function renderSyncProgress(attempt, status, running, failure) {
+  const sources = (attempt?.sources || []).filter((source) => source.configured);
+  const withProgress = sources.filter((source) => source.progress);
+  const active = sources.find((source) => source.status === "running");
+  const phase = running ? (syncProgressStages[active?.progress?.phase] ? active.progress.phase : "inventory")
+    : {completed: "complete", cancelled: "paused", failed: "blocked", needs_review: "blocked"}[status];
+  const card = $("sync-progress-card");
+  const announcement = $("sync-progress-announcement");
+  card.hidden = state.stopped || !phase || (!running && !withProgress.length);
+  if (card.hidden) {
+    announcement.textContent = "";
+    return false;
+  }
+  const source = running ? active
+    : phase === "paused" ? withProgress.find((entry) => entry.progress.phase === "paused" && entry.progress.total_bytes != null)
+      || withProgress.find((entry) => entry.progress.phase === "paused")
+    : phase === "blocked" ? sources.find((entry) => incompleteSources.has(entry.status))
+    : withProgress.findLast((entry) => entry.progress.total_bytes > 0) || withProgress.at(-1);
+  const progress = source?.progress;
+  const compact = phase === "complete" && sources.every((entry) => entry.status === "no_change");
+  const [title, explanation] = syncProgressCopy(phase, source, progress, compact, failure);
+  card.dataset.phase = phase;
+  card.dataset.compact = String(compact);
+  $("sync-progress-title").textContent = title;
+  $("sync-progress-explanation").textContent = explanation;
+  $("sync-progress-explanation").hidden = !explanation;
+
+  const total = progress?.total_bytes;
+  const showSize = !compact && Number.isSafeInteger(total) && total > 0;
+  const meter = $("sync-progress-meter");
+  meter.hidden = !showSize && !(running && total == null);
+  $("sync-progress-number").hidden = !showSize;
+  const saved = phase === "paused" || phase === "blocked";
+  const batch = progress?.batch;
+  const batchNumber = Number.isSafeInteger(batch) && batch > 0 ? counts(batch) : "";
+  const batchLabel = batchNumber
+    ? phase === "complete" ? `${sourceNames[source.kind]} · 共 ${batchNumber} 批` : `第 ${batchNumber} 批` : "";
+  let amount = "";
+  if (showSize) {
+    const value = saved ? progress.committed_bytes : progress.read_bytes;
+    const read = Number.isSafeInteger(value) ? Math.max(0, Math.min(value, total)) : 0;
+    const percent = read === total ? 100 : Math.min(99, Math.round(100 * (read / total)));
+    const size = syncProgressSize(read, total);
+    amount = saved ? `已保存 ${size}` : size;
+    $("sync-progress-percent").textContent = String(percent);
+    meter.style.setProperty("--read-percent", `${percent}%`);
+    meter.setAttribute("aria-valuenow", String(percent));
+    meter.setAttribute("aria-valuetext", [saved ? amount : `已读取 ${size}`, batchLabel].filter(Boolean).join("，"));
+  } else {
+    meter.removeAttribute("aria-valuenow");
+    meter.removeAttribute("aria-valuetext");
+  }
+  $("sync-progress-size").textContent = amount;
+  $("sync-progress-batch").textContent = batchLabel;
+  $("sync-progress-measures").hidden = compact || !(amount || batchLabel);
+
+  const otherSources = running && active ? sources.filter((entry) => entry !== active) : sources;
+  const statuses = $("sync-progress-sources");
+  statuses.hidden = !otherSources.length;
+  statuses.replaceChildren(...otherSources.map((entry) => {
+    const label = sourceStatusText(entry, entry.status === "ready" ? "queued" : entry.status);
+    const item = node("span", "sync-progress-source", `${sourceNames[entry.kind]} ${label}`);
+    item.dataset.kind = incompleteSources.has(entry.status) ? "warning"
+      : ["completed", "no_change"].includes(entry.status) ? "success" : "";
+    return item;
+  }));
+  const newCount = sources.reduce((sum, entry) => sum + (entry.progress?.new_count ?? entry.result?.new_count ?? 0), 0);
+  const revisedCount = sources.reduce((sum, entry) => sum + (entry.result?.revised_count ?? 0), 0);
+  const rows = $("sync-progress-rows");
+  rows.hidden = phase === "inventory" && !newCount && !revisedCount;
+  rows.textContent = `${phase === "complete" ? "本次新增" : "已入账"} ${counts(newCount)} 条`
+    + (revisedCount ? ` · 更新 ${counts(revisedCount)} 条` : "");
+  $("sync-progress-footer").hidden = compact || (statuses.hidden && rows.hidden);
+  const message = [title, explanation].filter(Boolean).join("。");
+  if (announcement.textContent !== message) announcement.textContent = message;
+  return true;
+}
 function renderSourceEndpoints() {
   const target = $("source-endpoints");
   target.hidden = !state.sources.length;
@@ -332,7 +462,7 @@ function renderSourceEndpoints() {
     const status = (starting || state.syncBusy && source.status === "ready") ? "queued" : source.status;
     const card = node("article", "source-endpoint");
     const heading = node("div", "source-title");
-    heading.append(node("strong", "", name), node("span", "tag", sourceStates[status] || "状态未知"));
+    heading.append(node("strong", "", name), node("span", "tag", sourceStatusText(source, status)));
     card.append(heading);
     if (!source.configured) {
       card.append(node("p", "", "在“数据来源”中选择 Codex 数据目录。"));
@@ -342,6 +472,10 @@ function renderSourceEndpoints() {
     card.append(node("p", "", last ? `上次成功 ${dateTime(last, true)}` : "尚无成功同步"));
     if (source.since) card.append(node("p", "", `读取范围自 ${source.since} 起（北京时间）`));
     const result = source.result;
+    const progress = source.progress;
+    if (status === "running" && Number.isSafeInteger(progress?.total_bytes) && progress.total_bytes > 0) {
+      card.append(node("p", "", `第 ${counts(progress.batch)} 批 · ${syncProgressSize(progress.read_bytes, progress.total_bytes)}`));
+    }
     const hasCurrentRange = result?.coverage_from && result?.coverage_through;
     const range = hasCurrentRange ? result : source.last_success_range;
     if (range?.coverage_from && range?.coverage_through) {
@@ -350,7 +484,7 @@ function renderSourceEndpoints() {
       const label = hasCurrentRange ? "已核实记录时间" : "上次成功覆盖";
       card.append(node("p", "", `${label}（北京时间）${from} 至 ${through}`));
     }
-    if (!starting && ["completed", "no_change", "partial"].includes(status) && result) {
+    if (!starting && status !== "queued" && status !== "running" && result) {
       const parts = [];
       if (result.new_count != null) parts.push(`新增 ${counts(result.new_count)} 条`);
       if (result.revised_count) parts.push(`更新 ${counts(result.revised_count)} 条`);
@@ -381,9 +515,10 @@ function renderSource() {
   const partial = state.sources.some((source) => source.status === "partial") || (succeeded.length && unavailable);
   const failed = !running && (status === "failed" || !status && unavailable && !partial);
   const needsReview = !running && !failed && status === "needs_review";
+  const paused = status === "cancelled";
   const last = ledger?.last_successful_sync_at;
   const bindingRequired = !configured.length;
-  const mode = running ? "同步中" : status === "cancelled" ? "已取消" : failed ? "同步失败"
+  const mode = running ? "同步中" : paused ? (attempt?.sources?.some((source) => source.progress) ? "已停止" : "已取消") : failed ? "同步失败"
     : partial ? "部分完成" : needsReview ? "需要核对" : bindingRequired ? "待确认本机来源"
     : status === "completed" || succeeded.length === configured.length ? "已同步" : "本地资料";
   const modeLabel = $("source-mode");
@@ -393,12 +528,17 @@ function renderSource() {
   $("source-description").textContent = ledger
     ? `${counts(amount.detail_count)} 条明细${period} · ${last ? `上次成功同步 ${dateTime(last)}` : "尚无成功同步"}`
     : "正在读取本地资料。";
-  $("load-default").textContent = state.syncBusy ? "正在同步…" : bindingRequired ? "确认数据来源" : "立即同步";
-  $("sync-error").hidden = !failed && (running || !partial);
   const reason = attempt?.result?.error_message || attempt?.message || unavailable?.message || "同步未完成，请稍后重试。";
   const saved = last || amount.detail_count > 0;
-  $("sync-error").textContent = failed
-    ? `${reason} ${saved ? "当前显示已保存的本地数据。" : ""}${last ? "" : "尚未成功同步，当前统计不代表实际用量。"}`
+  const failureContext = `${saved ? "当前显示已保存的本地数据。" : ""}${last ? "" : "尚未成功同步，当前统计不代表实际用量。"}`;
+  const progressVisible = renderSyncProgress(attempt, status, running, failed ? {reason, context: failureContext} : null);
+  const retry = failed || unavailable || configured.some((source) => source.status === "partial" && sourceIssueSummary(source.result?.issues));
+  const start = $("load-default");
+  start.textContent = state.syncBusy ? "正在同步…" : bindingRequired ? "确认数据来源"
+    : paused ? "继续同步" : retry ? "重试同步" : "立即同步";
+  start.classList.toggle("primary", !running && !bindingRequired && Boolean(paused || retry));
+  $("sync-error").hidden = progressVisible || (!failed && (running || !partial));
+  $("sync-error").textContent = failed ? `${reason} ${failureContext}`
     : !running && partial ? "部分用量未同步。展开同步状态查看原因。" : "";
   renderSourceEndpoints();
   renderDirectories(); syncActions();
@@ -422,17 +562,31 @@ async function watchSync(job, generation = state.syncGeneration) {
   const isCurrent = () => generation === state.syncGeneration && !state.stopped;
   if (!isCurrent()) return;
   const published = new Set();
+  let dataRevision = state.ledger?.data_revision ?? -1;
   const accept = (latest) => {
     state.sync = latest;
     state.syncBusy = latest.status === "running";
     if (!state.syncBusy) state.syncCancelling = false;
     updateSources(latest.sources);
-    const before = published.size;
+    let changed = false;
     for (const source of latest.sources || []) {
-      if (["completed", "no_change", "partial"].includes(source.status)) published.add(source.kind);
+      const revision = source.result?.data_revision;
+      if (Number.isSafeInteger(revision)) {
+        published.add(source.kind);
+        if (revision > dataRevision) {
+          dataRevision = revision;
+          changed = true;
+        }
+      } else if (!published.has(source.kind) && ["completed", "no_change", "partial"].includes(source.status)) {
+        published.add(source.kind);
+        changed = true;
+      }
     }
-    if (!published.size && ["completed", "needs_review"].includes(syncStatus(latest))) published.add("job");
-    if (published.size > before) {
+    if (!published.size && ["completed", "needs_review"].includes(syncStatus(latest))) {
+      published.add("job");
+      changed = true;
+    }
+    if (changed) {
       invalidate("本地用量已更新，请更新预览");
       invalidateAssociations("用量已更新，请刷新项目费用与归属记录。");
       state.syncPreviewPending = true;
@@ -457,8 +611,12 @@ async function watchSync(job, generation = state.syncGeneration) {
   if (!isCurrent() || state.sync !== finished) return;
   renderSource();
   const status = syncStatus(state.sync);
+  if (state.activePage === "usage" && !$("sync-progress-card").hidden) return;
   if (status === "cancelled") {
-    notify(published.size ? "已取消同步，完成的来源已入账。" : "已取消同步，已有台账仍可查询。", "info");
+    const batched = state.sync.sources?.some((source) => source.progress);
+    const message = !published.size ? "已取消同步，已有台账仍可查询。"
+      : batched ? "同步已停止，已入账的批次已保留。" : "已取消同步，完成的来源已入账。";
+    notify(message, "info");
     return;
   }
   if (status === "failed") return;
@@ -2593,25 +2751,30 @@ for (const id of ["project-select", "availability-mode"]) $(id).addEventListener
   if (!state.ledger || state.busy) invalidate();
   else await run("正在更新预览…", analyze);
 });
-const ledgerSettings = $("ledger-settings");
-function closeLedgerSettings(restoreFocus = false) {
-  ledgerSettings.open = false;
-  if (!restoreFocus) return;
-  const trigger = ledgerSettings.querySelector("summary");
-  trigger?.focus({preventScroll: true});
-  return trigger;
+function bindPopoverDismissal(details) {
+  const close = (restoreFocus = false) => {
+    details.open = false;
+    if (!restoreFocus) return;
+    const trigger = details.querySelector("summary");
+    trigger?.focus({preventScroll: true});
+    return trigger;
+  };
+  details.addEventListener("focusout", (event) => {
+    if (details.open && !details.contains(event.relatedTarget)) close();
+  });
+  details.addEventListener("keydown", (event) => {
+    if (!details.open || event.key !== "Escape") return;
+    event.preventDefault();
+    close(true);
+  });
+  document.body.addEventListener("click", (event) => {
+    if (details.open && !details.contains(event.target)) close();
+  });
+  return close;
 }
-ledgerSettings.addEventListener("focusout", (event) => {
-  if (ledgerSettings.open && !ledgerSettings.contains(event.relatedTarget)) closeLedgerSettings();
-});
-ledgerSettings.addEventListener("keydown", (event) => {
-  if (!ledgerSettings.open || event.key !== "Escape") return;
-  event.preventDefault();
-  closeLedgerSettings(true);
-});
-document.body.addEventListener("click", (event) => {
-  if (ledgerSettings.open && !ledgerSettings.contains(event.target)) closeLedgerSettings();
-});
+const ledgerSettings = $("ledger-settings");
+const closeLedgerSettings = bindPopoverDismissal(ledgerSettings);
+bindPopoverDismissal($("sync-details"));
 $("source-options").addEventListener("click", () => { void openSourceSettings(closeLedgerSettings(true)); });
 $("backup-options").addEventListener("click", () => {
   closeLedgerSettings(true);

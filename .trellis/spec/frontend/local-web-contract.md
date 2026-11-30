@@ -16,7 +16,7 @@
 | `GET /api/codex-sources` | `sources`、`windows_default`、`distributions` 和 `history_default_since` |
 | `POST /api/codex-sources` | `{kind,root,distribution?,since?}`。校验后确认并返回 `sources`，不会隐式同步 |
 | `POST /api/sync` | `{trigger?}`，值为 `startup` 或 `manual`，默认手动，返回异步 job |
-| `GET /api/sync/{job}` | `running/completed/failed/needs_review/cancelled` 与逐端结果，只有 running 继续轮询 |
+| `GET /api/sync/{job}` | `running/completed/failed/needs_review/cancelled` 与逐端进度和结果，只有 running 继续轮询 |
 | `POST /api/sync/{job}/cancel` | 请求有限后台作业取消，轮询终态确认结果 |
 | `POST /api/session-metadata` | 使用已确认本机 Codex 根刷新旧台账的目录依据 |
 | `GET /api/projects` | 项目配置与分类 revision |
@@ -53,9 +53,11 @@
 
 `api()` 统一 same-origin Cookie、JSON 与 X-AHA-CSRF；Cookie 按端口命名。启动 URL 与 runtime 凭证不得进入业务链接、日志或导出。
 
-同步与普通操作分别使用 syncBusy 与 busy。本地查询在后台读取期间继续可用。job 的 `sources` 逐端报告本次尝试，运行前保留绑定及先前成功时间。任一端完成发布即使另一个端随后失败或取消，页面也要失效旧预览。页面刷新时，最近任务的来源种类、根目录、发行版和起日均须匹配当前绑定。配置改变后保留台账和对应来源的历史结果，忽略旧绑定的迟到轮询。
+同步与普通操作分别使用 syncBusy 与 busy。本地查询在后台读取期间继续可用。job 的 `sources` 逐端报告本次尝试，运行前保留绑定及先前成功时间。一次 job 自动续批。任一批发布后若资料变化，即使随后失败或取消，页面也要失效旧预览。页面刷新时，最近任务的来源种类、根目录、发行版和起日均须匹配当前绑定。配置改变后保留台账和对应来源的历史结果，忽略旧绑定的迟到轮询。
 
 每端 `sources` 有 `kind`、`root`、`distribution`、`since`、`configured` 和 `status`。成功时间为 `last_success_at`，当前 `result` 可含 `coverage_from`、`coverage_through`、`issues` 与新增/核对计数。日期采用北京时间，失败仍可在 `last_success_range` 查看最近成功范围。
+
+作业端点可带 `progress` 对象。字段 `phase` 为 `inventory/reading/committing/complete/paused/blocked`，`batch` 从 1 起，`read_bytes`、`committed_bytes` 和 `total_bytes` 以字节计，`total_bytes=null` 表示正在确定范围。读取进度与已提交 `new_count` 分开。处于入账阶段仍为运行中，终态按覆盖和实际提交结果呈现。轮询可用累计的 `source.result.data_revision` 判断先前批次的数据变化。
 
 设置时 `kind` 为 `windows` 或 `wsl`，WSL 必须明确选择发行版，空根按当前环境发现。起日 `since` 是北京时间 `YYYY-MM-DD`（含该日），空字符串读取全部历史。旧台账初次确认默认使用最后一个已有历史日，修改起日时重扫并按稳定事件去重。设置弹窗、发现、保存与同步互有独立的请求身份。
 

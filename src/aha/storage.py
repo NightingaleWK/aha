@@ -22,7 +22,7 @@ from .domain import AppError, canonical_bytes
 from .migrations import SCHEMA_VERSION, SUPPORTED_BACKUP_SCHEMAS, initialize, sqlite_wal_safe
 
 if TYPE_CHECKING:
-    from .codex_sessions import CodexSource
+    from .codex_sessions import CodexSource, ScanPlan
 
 
 class Store:
@@ -327,12 +327,14 @@ class Store:
         startup_id: str | None = None,
         cancel: threading.Event | None = None,
         since: str | None = None,
+        plan: ScanPlan | None = None,
+        on_commit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         from .native_sync import sync_codex
 
         return sync_codex(
             self, source, source_id, trigger=trigger, startup_id=startup_id, cancel=cancel,
-            since=since,
+            since=since, plan=plan, on_commit=on_commit,
         )
 
     def refresh_metadata(self, roots: list[Path]) -> dict[str, Any]:

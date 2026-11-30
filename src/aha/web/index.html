@@ -48,9 +48,31 @@
               </div>
             </details>
             <button id="load-default" class="button" type="button" data-sync-control disabled>立即同步</button>
-            <button id="cancel-sync" class="button" type="button" data-sync-control hidden>取消同步</button>
+            <button id="cancel-sync" class="button" type="button" data-sync-control hidden>停止同步</button>
           </div>
         </header>
+        <section id="sync-progress-card" class="sync-progress-card" aria-labelledby="sync-progress-title" hidden>
+          <div class="sync-progress-heading">
+            <span class="sync-progress-icon" aria-hidden="true"></span>
+            <div class="sync-progress-copy">
+              <h2 id="sync-progress-title"></h2>
+              <p id="sync-progress-explanation"></p>
+            </div>
+            <div id="sync-progress-number" class="sync-progress-number" aria-hidden="true" hidden>
+              <strong><span id="sync-progress-percent"></span><span class="sync-progress-percent-unit">%</span></strong>
+              <span>读取进度</span>
+            </div>
+          </div>
+          <div id="sync-progress-meter" class="sync-progress-meter" role="progressbar" aria-label="日志读取进度" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+          <div id="sync-progress-measures" class="sync-progress-measures" aria-hidden="true">
+            <span id="sync-progress-size"></span><span id="sync-progress-batch"></span>
+          </div>
+          <div id="sync-progress-footer" class="sync-progress-footer">
+            <span id="sync-progress-sources" class="sync-progress-sources"></span>
+            <span id="sync-progress-rows"></span>
+          </div>
+        </section>
+        <div id="sync-progress-announcement" class="sr-only" role="status" aria-atomic="true"></div>
         <p id="sync-error" class="warning sync-error" role="alert" hidden></p>
         <section class="panel filter-panel" aria-label="筛选条件">
           <div class="filter-grid">

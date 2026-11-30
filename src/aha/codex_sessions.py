@@ -20,6 +20,7 @@ from .codex_source_io import (
     READ_BYTES,
     FileStamp,
     SourceFile,
+    SourceFiles,
     source_files,
 )
 from .codex_source_io import (
@@ -697,7 +698,7 @@ def _merge_time(first: int | None, latest: int | None, instant: int) -> tuple[in
     )
 
 
-def _saved_offset(saved: dict[str, Any], file: SourceFile, fact: FileStamp, budget: _Budget) -> int:
+def _matching_offset(saved: dict[str, Any], fact: FileStamp) -> int:
     size = saved.get("offset")
     signature = saved.get("signature")
     if (
@@ -706,19 +707,35 @@ def _saved_offset(saved: dict[str, Any], file: SourceFile, fact: FileStamp, budg
         and all(type(item) is int for item in signature)
         and signature[:2] == list(fact.identity)
         and (fact.size > signature[2] or fact.signature == signature)
-        and saved.get("anchor") == _anchor(file, size, budget)
     ):
         return size
     return 0
 
 
+def _saved_offset(saved: dict[str, Any], file: SourceFile, fact: FileStamp, budget: _Budget) -> int:
+    size = _matching_offset(saved, fact)
+    return size if size and saved.get("anchor") == _anchor(file, size, budget) else 0
+
+
 def _scan_file(
-    file: SourceFile, listed: FileStamp, saved: dict[str, Any], budget: _Budget
-) -> tuple[list[NativeUsage], dict[str, Any]]:
+    file: SourceFile,
+    listed: FileStamp,
+    saved: dict[str, Any],
+    budget: _Budget,
+    *,
+    frozen: bool,
+    on_read: Callable[[int], None] | None,
+) -> tuple[list[NativeUsage], dict[str, Any], bool]:
     fact = file.stamp()
     if fact.identity != listed.identity:
         raise _CompareFailed
     compressed = fact.path.endswith(".zst")
+    if frozen and (
+        fact.size < listed.size
+        or ((compressed or fact.size == listed.size) and fact.signature != listed.signature)
+    ):
+        raise _CompareFailed
+    extent = listed if frozen else fact
     if compressed:
         candidate = saved.get("offset")
         offset = candidate if (
@@ -727,7 +744,9 @@ def _scan_file(
             and saved.get("anchor") == _anchor(file, fact.size, budget)
         ) else 0
     else:
-        offset = _saved_offset(saved, file, fact, budget)
+        offset = _saved_offset(saved, file, extent, budget)
+    start_offset = offset
+    notice_at = offset + READ_BYTES
     parser = _Parser.create(fact.path, saved.get("state") if offset else None)
     previous_issues = saved.get("durable_issues", {}) if offset else {}
     first = saved.get("first_at") if offset else None
@@ -737,11 +756,11 @@ def _scan_file(
         raise _BadArchive("archive_input_limit")
     if not remaining_bytes or (compressed and fact.size > remaining_bytes):
         raise _ScanLimit
-    end = fact.size if compressed else min(fact.size, offset + remaining_bytes)
+    end = extent.size if compressed else min(extent.size, offset + remaining_bytes)
     discarding = saved.get("discarding") if offset else None
     lines = _Lines(discarding if discarding in ("unknown", "unrelated") else None)
     events: list[NativeUsage] = []
-    finished = end == fact.size
+    finished = end == extent.size
     cap_reached = False
     initial_anchor = _anchor(file, min(end, ANCHOR_BYTES), budget)
     if compressed:
@@ -752,6 +771,9 @@ def _scan_file(
     for line, size, oversized in lines.read(pieces):
         budget.check()
         offset += size
+        if on_read is not None and not compressed and offset >= notice_at:
+            on_read(offset)
+            notice_at = offset + READ_BYTES
         if oversized is not None:
             parser.read_oversized(oversized, line)
             continue
@@ -813,14 +835,193 @@ def _scan_file(
         raise _CompareFailed
     return events, {
         "version": CURSOR_VERSION,
-        "signature": fact.signature,
+        "signature": extent.signature,
         "offset": offset,
         "discarding": next_discarding,
         "anchor": _anchor(file, fact.size if compressed else offset, budget),
         "state": parser.saved(),
         "finished": finished, "first_at": first, "last_at": latest,
         "durable_issues": dict(issues), "issues": dict(issues + transient),
+    }, offset > start_offset
+
+
+def _cursor_issues(cursor: dict[str, Any]) -> Counter[str]:
+    saved = cursor.get("issues")
+    if not isinstance(saved, dict):
+        return Counter()
+    return Counter({
+        key: value for key, value in saved.items()
+        if isinstance(key, str) and type(value) is int and value > 0
+    })
+
+
+def _cursor_range(
+    cursor: dict[str, Any], first: int | None, latest: int | None,
+) -> tuple[int | None, int | None]:
+    for instant in (cursor.get("first_at"), cursor.get("last_at")):
+        if type(instant) is int:
+            first, latest = _merge_time(first, latest, instant)
+    return first, latest
+
+
+@dataclass(frozen=True)
+class _PlannedFile:
+    stamp: FileStamp
+    start: int
+
+    @property
+    def size(self) -> int:
+        return self.stamp.size - self.start
+
+
+@dataclass
+class ScanPlan:
+    """One bounded source inventory, carried across committed scan batches."""
+
+    on_read: Callable[[int, int], None]
+    total_bytes: int | None = field(default=None, init=False)
+    read_bytes: int = field(default=0, init=False)
+    has_more: bool = field(default=False, init=False)
+    _files: list[_PlannedFile] | None = field(default=None, init=False)
+    _next_file: int = field(default=0, init=False)
+    _files_seen: int = field(default=0, init=False)
+    _active_bytes: int = field(default=0, init=False)
+    _resume_offset: int = field(default=0, init=False)
+    _issues: Counter[str] = field(default_factory=Counter, init=False)
+    _active_issues: Counter[str] = field(default_factory=Counter, init=False)
+    _first_at: int | None = field(default=None, init=False)
+    _last_at: int | None = field(default=None, init=False)
+    _published_bytes: int = field(default=0, init=False)
+    _last_notice: float = field(default=0, init=False)
+
+    def _report(self, amount: int, *, force: bool = False) -> None:
+        assert self.total_bytes is not None
+        now = monotonic()
+        if force or (amount > self._published_bytes and now - self._last_notice >= 0.2):
+            self._published_bytes = max(self._published_bytes, amount)
+            self.on_read(self._published_bytes, self.total_bytes)
+            self._last_notice = now
+
+
+type _LoadCursor = Callable[[str], dict[str, Any] | None]
+type _ReadRollout = Callable[
+    [FileStamp, dict[str, Any], Callable[[int], None] | None], tuple[dict[str, Any], bool]
+]
+
+
+def _compatible_saved(load_cursor: _LoadCursor, path: str) -> dict[str, Any]:
+    saved = load_cursor(path) or {}
+    return saved if _compatible_cursor(saved) else {}
+
+
+def _finished_file(saved: dict[str, Any], stamp: FileStamp) -> bool:
+    return saved.get("signature") == stamp.signature and saved.get("finished") is True
+
+
+def _inventory(files: SourceFiles, load_cursor: _LoadCursor, budget: _Budget) -> list[_PlannedFile]:
+    planned = []
+    for listed in files.files():
+        budget.check()
+        saved = _compatible_saved(load_cursor, listed.path)
+        start = 0
+        if _finished_file(saved, listed):
+            start = listed.size
+        elif not listed.path.endswith(".zst"):
+            start = _matching_offset(saved, listed)
+        planned.append(_PlannedFile(listed, start))
+    return planned
+
+
+def _scan_receipt(
+    budget: _Budget,
+    issues: Counter[str],
+    count: int,
+    first: int | None = None,
+    latest: int | None = None,
+) -> dict[str, Any]:
+    _cancelled(budget.cancel)
+    return {
+        "files": count, "bytes_read": budget.bytes_read, "events": budget.events,
+        "coverage": "partial" if issues else "complete", "issues": dict(issues),
+        "first_at": first, "last_at": latest,
     }
+
+
+def _check_batch(budget: _Budget) -> None:
+    budget.check()
+    if budget.events >= MAX_SOURCE_EVENTS or budget.bytes_read >= MAX_SOURCE_BYTES:
+        raise _ScanLimit
+
+
+def _scan_planned(
+    plan: ScanPlan,
+    files: SourceFiles,
+    load_cursor: _LoadCursor,
+    read_rollout: _ReadRollout,
+    budget: _Budget,
+) -> dict[str, Any]:
+    if plan._files is None:
+        try:
+            plan._files = _inventory(files, load_cursor, budget)
+        except _ScanLimit:
+            return _scan_receipt(budget, files.issues + Counter({"inventory_timeout": 1}), 0)
+        plan._issues.update(files.issues)
+        plan.total_bytes = sum(item.size for item in plan._files)
+        # Inventory and rollout reading have independent, finite deadlines.
+        budget.deadline = monotonic() + SCAN_SECONDS
+
+    plan._report(plan.read_bytes, force=True)
+    start = plan._next_file
+    offset_moved = False
+    try:
+        while plan._next_file < len(plan._files):
+            _check_batch(budget)
+            item = plan._files[plan._next_file]
+            plan._files_seen = max(plan._files_seen, plan._next_file + 1)
+            saved = _compatible_saved(load_cursor, item.stamp.path)
+            completed = plan.read_bytes - plan._active_bytes
+
+            def report(offset: int) -> None:
+                plan._report(completed + max(0, offset - item.start))
+
+            try:
+                cursor, advanced = read_rollout(item.stamp, saved, report)
+            except _CompareFailed:
+                plan._issues["file_changed_or_unavailable"] += 1
+                plan._issues.update(plan._active_issues)
+            else:
+                issues = _cursor_issues(cursor)
+                offset = cursor.get("offset", 0)
+                plan._first_at, plan._last_at = _cursor_range(cursor, plan._first_at, plan._last_at)
+                if cursor.get("finished") is not True:
+                    plan._active_issues = issues
+                    plan._active_issues.pop("scan_limit", None)
+                    plan._active_bytes = 0 if item.stamp.path.endswith(".zst") else max(
+                        0, offset - item.start,
+                    )
+                    plan.read_bytes = completed + plan._active_bytes
+                    offset_moved = advanced and offset > plan._resume_offset
+                    plan._resume_offset = offset
+                    break
+                plan._issues.update(issues)
+                if "offset" in cursor:  # A rejected archive saves a signature without an offset.
+                    plan.read_bytes = completed + item.size
+            plan._active_issues.clear()
+            plan._active_bytes = plan._resume_offset = 0
+            plan._next_file += 1
+            plan._report(plan.read_bytes)
+    except _ScanLimit:
+        pass
+
+    remaining = plan._next_file < len(plan._files)
+    plan.has_more = remaining and (plan._next_file > start or offset_moved)
+    issues = plan._issues + plan._active_issues
+    if remaining:
+        issues["scan_limit"] += 1
+        if not plan.has_more:
+            issues["scan_stalled"] += 1
+    plan._report(plan.read_bytes, force=True)
+    return _scan_receipt(budget, issues, plan._files_seen, plan._first_at, plan._last_at)
 
 
 def scan_source(
@@ -830,6 +1031,7 @@ def scan_source(
     on_cursor: Callable[[str, dict[str, Any]], None],
     *,
     cancel: threading.Event | None = None,
+    plan: ScanPlan | None = None,
 ) -> dict[str, Any]:
     """Offer validated segments and resume state for a single source transaction."""
     budget = _Budget(cancel, monotonic() + SCAN_SECONDS)
@@ -847,52 +1049,50 @@ def scan_source(
 
     with source_files(source, check) as files:
         opening = False
+
+        def read_rollout(
+            listed: FileStamp,
+            saved: dict[str, Any],
+            on_read: Callable[[int], None] | None = None,
+        ) -> tuple[dict[str, Any], bool]:
+            if _finished_file(saved, listed):
+                return saved, False
+            try:
+                opened = files.open(listed.path)
+                events, cursor, advanced = _scan_file(
+                    opened, listed, saved, budget, frozen=plan is not None, on_read=on_read,
+                )
+            except OSError as exc:
+                raise _CompareFailed from exc
+            except _BadArchive as exc:
+                events, advanced = [], False
+                cursor = {
+                    "version": CURSOR_VERSION, "signature": listed.signature,
+                    "finished": True, "issues": {str(exc): 1},
+                }
+            files.close_file()
+            for event in events:
+                _cancelled(cancel)
+                on_event(event)
+            on_cursor(listed.path, cursor)
+            budget.events += len(events)
+            return cursor, advanced
+
+        if plan is not None:
+            return _scan_planned(plan, files, load_cursor, read_rollout, budget)
         try:
             for listed in files.files():
-                budget.check()
-                if budget.events >= MAX_SOURCE_EVENTS or budget.bytes_read >= MAX_SOURCE_BYTES:
-                    raise _ScanLimit
+                _check_batch(budget)
                 count += 1
-                saved = load_cursor(listed.path) or {}
-                if not _compatible_cursor(saved):
-                    saved = {}
-                events: list[NativeUsage]
-                if saved.get("signature") == listed.signature and saved.get("finished") is True:
-                    events, cursor = [], saved
-                else:
-                    try:
-                        opened = files.open(listed.path)
-                        events, cursor = _scan_file(opened, listed, saved, budget)
-                    except (OSError, _CompareFailed):
-                        issues["file_changed_or_unavailable"] += 1
-                        continue
-                    except _BadArchive as exc:
-                        events = []
-                        cursor = {
-                            "version": CURSOR_VERSION, "signature": listed.signature,
-                            "finished": True, "issues": {str(exc): 1},
-                        }
-                    files.close_file()
-                    for event in events:
-                        _cancelled(cancel)
-                        on_event(event)
-                    on_cursor(listed.path, cursor)
-                budget.events += len(events)
-                cursor_issues = cursor.get("issues")
-                if isinstance(cursor_issues, dict):
-                    issues.update({
-                        key: value for key, value in cursor_issues.items()
-                        if type(value) is int and value > 0
-                    })
-                for instant in (cursor.get("first_at"), cursor.get("last_at")):
-                    if type(instant) is int:
-                        first, latest = _merge_time(first, latest, instant)
+                saved = _compatible_saved(load_cursor, listed.path)
+                try:
+                    cursor, _ = read_rollout(listed, saved)
+                except _CompareFailed:
+                    issues["file_changed_or_unavailable"] += 1
+                    continue
+                issues.update(_cursor_issues(cursor))
+                first, latest = _cursor_range(cursor, first, latest)
         except _ScanLimit:
             issues["scan_limit"] += 1
         issues.update(files.issues)
-    _cancelled(cancel)
-    return {
-        "files": count, "bytes_read": budget.bytes_read, "events": budget.events,
-        "coverage": "partial" if issues else "complete", "issues": dict(issues),
-        "first_at": first, "last_at": latest,
-    }
+    return _scan_receipt(budget, issues, count, first, latest)

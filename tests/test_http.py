@@ -327,6 +327,127 @@ class HTTPTests(unittest.TestCase):
             )
             self.assertEqual(mocked.call_count, 1)
 
+    def test_startup_reads_all_batches_of_the_initial_range_under_one_job(self) -> None:
+        rollout = write_rollout(self.source_root, 7)
+        planned_bytes = rollout.stat().st_size
+        self.configure_windows()
+        between_batches, resume = threading.Event(), threading.Event()
+        sync_codex = self.server.app.store.sync_codex
+        calls = 0
+
+        def sync(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                between_batches.set()
+                self.assertTrue(resume.wait(5))
+            return sync_codex(*args, **kwargs)
+
+        with patch("aha.codex_sessions.MAX_FILE_EVENTS", 2), patch.object(
+            self.server.app.store, "sync_codex", side_effect=sync
+        ):
+            job = self.json("POST", "/api/sync", {"trigger": "startup"})
+            try:
+                self.assertTrue(between_batches.wait(5))
+                mid = self.json("GET", f"/api/sync/{job['id']}")
+                self.assertEqual(mid["status"], "running", mid)
+                source = mid["sources"][0]
+                progress = source["progress"]
+                self.assertEqual(progress["phase"], "reading")
+                self.assertEqual(progress["batch"], 2)
+                self.assertEqual(progress["total_bytes"], planned_bytes)
+                self.assertLess(0, progress["committed_bytes"])
+                self.assertLess(progress["committed_bytes"], planned_bytes)
+                self.assertEqual(progress["read_bytes"], progress["committed_bytes"])
+                self.assertEqual(progress["new_count"], 2)
+                ledger = self.json("GET", "/api/ledger")
+                self.assertEqual(source["result"]["data_revision"], ledger["data_revision"])
+                self.assertEqual(ledger["counts"]["detail_count"], 2)
+                self.assertIsNone(ledger["last_successful_sync_at"])
+                self.assertEqual(self.json("GET", "/api/status")["sync"], mid)
+                repeat = self.json("POST", "/api/sync", {"trigger": "startup"})
+                self.assertEqual(repeat["id"], job["id"])
+                self.assertEqual(self.request("POST", "/api/sync", {})[0], 409)
+                write_rollout(self.source_root, 9, first_index=7)
+            finally:
+                resume.set()
+            finished = self.wait_sync(job)
+
+        self.assertGreater(calls, 1)
+        self.assertEqual(finished["id"], job["id"])
+        self.assertEqual(finished["status"], "completed", finished)
+        self.assertEqual(finished["result"]["new_count"], 7)
+        source = finished["sources"][0]
+        self.assertEqual(source["progress"]["phase"], "complete")
+        self.assertEqual(source["progress"]["committed_bytes"], planned_bytes)
+        self.assertEqual(source["progress"]["new_count"], 7)
+        self.assertEqual(source["result"]["files"], 1)
+        self.assertEqual(source["result"]["issues"], {})
+        with self.server.app.store.read_connection() as connection:
+            runs = connection.execute(
+                "SELECT COUNT(*),COUNT(startup_id) FROM sync_runs WHERE trigger='startup'"
+            ).fetchone()
+            self.assertEqual(tuple(runs), (calls, 1))
+        follow_up = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(follow_up["result"]["new_count"], 2)
+        replay = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(replay["sources"][0]["status"], "no_change")
+        self.assertEqual(self.analyze()["summary"]["detail_count"], 9)
+
+    def test_cancel_before_later_batch_commits_preserves_progress_and_resumes(self) -> None:
+        self.load_usage(1)
+        before = self.json("GET", "/api/ledger")
+        write_rollout(self.source_root, 7, first_index=1)
+        committing, release = threading.Event(), threading.Event()
+        sync_codex = self.server.app.store.sync_codex
+        calls = 0
+
+        def sync(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                on_commit = kwargs["on_commit"]
+
+                def block_commit() -> None:
+                    on_commit()
+                    committing.set()
+                    self.assertTrue(release.wait(5))
+
+                kwargs["on_commit"] = block_commit
+            return sync_codex(*args, **kwargs)
+
+        with patch("aha.codex_sessions.MAX_FILE_EVENTS", 2), patch.object(
+            self.server.app.store, "sync_codex", side_effect=sync
+        ):
+            job = self.json("POST", "/api/sync", {})
+            try:
+                self.assertTrue(committing.wait(5))
+                current = self.json("GET", f"/api/sync/{job['id']}")
+                progress = current["sources"][0]["progress"]
+                checkpoint = progress["committed_bytes"]
+                self.assertEqual(progress["phase"], "committing")
+                self.assertGreater(progress["read_bytes"], checkpoint)
+                self.assertEqual(progress["new_count"], 2)
+                self.assertEqual(self.analyze()["summary"]["detail_count"], 3)
+                self.json("POST", f"/api/sync/{job['id']}/cancel", {})
+            finally:
+                release.set()
+            finished = self.wait_sync(job)
+
+        self.assertEqual(finished["status"], "cancelled", finished)
+        source = finished["sources"][0]
+        self.assertEqual(source["progress"]["phase"], "paused")
+        self.assertEqual(source["progress"]["read_bytes"], checkpoint)
+        self.assertEqual(source["result"]["new_count"], 2)
+        stopped = self.json("GET", "/api/ledger")
+        self.assertEqual(stopped["counts"]["detail_count"], 3)
+        self.assertEqual(stopped["last_attempt"]["error_code"], "sync_cancelled")
+        self.assertEqual(stopped["last_successful_sync_at"], before["last_successful_sync_at"])
+        resumed = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(resumed["status"], "completed", resumed)
+        self.assertEqual(resumed["result"]["new_count"], 4)
+        self.assertEqual(self.analyze()["summary"]["detail_count"], 7)
+
     def test_failed_sync_keeps_local_data_and_previous_preview(self) -> None:
         self.load_usage()
         analysis = self.analyze()

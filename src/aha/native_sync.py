@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing
 from datetime import datetime, time
+from functools import partial
 from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from .domain import (
 from .sync import LOCAL_STAGING_TIMEOUT, _CombinedCancel, _execute, _record_observation
 
 if TYPE_CHECKING:
+    from .codex_sessions import ScanPlan
     from .storage import Store
     from .sync import _Stager
 
@@ -99,7 +101,14 @@ class NativeBatch:
             (content_hash([self.since, relative_path]), self.store._encode(cursor)),
         )
 
-    def read(self, source: CodexSource, stager: _Stager) -> dict[str, Any]:
+    def read(
+        self,
+        source: CodexSource,
+        stager: _Stager,
+        *,
+        plan: ScanPlan | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         self._open_spool()
         started = perf_counter()
         with self.store.read_connection() as reader:
@@ -115,11 +124,14 @@ class NativeBatch:
                     raise AppError("storage_damaged", "原生读取进度无法读取。", 409)
                 return decoded
 
-            result = scan_source(
+            scan = scan_source if plan is None else partial(scan_source, plan=plan)
+            result = scan(
                 source, load_cursor, self.observe, self.remember_cursor,
                 cancel=_CombinedCancel(self.store._sync_cancel, stager.cancel),
             )
         stager.timings["source_scan_ms"] = (perf_counter() - started) * 1000
+        if on_commit is not None:
+            on_commit()
         started = perf_counter()
         stager.processing_deadline = monotonic() + LOCAL_STAGING_TIMEOUT
         for row in self.spool.execute("""
@@ -357,13 +369,16 @@ def sync_codex(
     startup_id: str | None,
     cancel: threading.Event | None,
     since: str | None,
+    plan: ScanPlan | None = None,
+    on_commit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     name = "Windows Codex" if source.kind == "windows" else "WSL Codex"
     descriptor = {"kind": "codex_" + source.kind, "name": name}
     with ExitStack() as resources:
         batch = NativeBatch(store, source_id, resources, since)
         return _execute(
-            store, descriptor, lambda stager: batch.read(source, stager), None,
+            store, descriptor,
+            lambda stager: batch.read(source, stager, plan=plan, on_commit=on_commit), None,
             source_id=source_id, trust="live", trigger=trigger, startup_id=startup_id,
             cancel=cancel, native=batch,
         )
