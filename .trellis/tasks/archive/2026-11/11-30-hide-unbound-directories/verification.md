@@ -30,11 +30,11 @@
 
 ## 发版评估
 
-最近公开版本为 v0.8.0。远端 main 在该版之后的变更为发布验收和任务记录。当前分支累计包含本次目录隐藏、一次同步自动分批和进度展示、日期表格默认倒序。[v0.8.0 正式发布](https://github.com/NightingaleWK/aha/releases/tag/v0.8.0)
+发版前最近的公开版本为 v0.8.0。远端 main 在该版之后的变更为发布验收和任务记录。当前分支累计包含本次目录隐藏、一次同步自动分批和进度展示、日期表格默认倒序。[v0.8.0 正式发布](https://github.com/NightingaleWK/aha/releases/tag/v0.8.0)
 
 2026-11-30，用户确认将目录隐藏、一键同步及进度、默认日期倒序合并发布一版，目标为 v0.9.0。[What’s New 预览](./whats-new-preview.md)
 
-正式候选仍需 GitHub 构建和候选验收回执。托盘实点、Excel 和 A4 打印纳入正式候选专项。正式发布以 GitHub 候选和专项验收结果为准。[本地提交计划](./commit-plan.md)
+本次正式候选需通过 GitHub 构建、托盘实点、Excel 与 A4 打印等适用验收。[本地提交计划](./commit-plan.md)
 
 功能 PR 的 Windows CI 通过，三项近期改动于 `dcf55491da3dbdb997d42ceef3747fa09b9778fd` 合入 main。[功能 PR #20](https://github.com/NightingaleWK/aha/pull/20) · [Windows CI](https://github.com/NightingaleWK/aha/actions/runs/46382659775)
 
@@ -42,8 +42,14 @@
 
 ## v0.9.0 候选验收
 
-GitHub 已完成确切候选源码的目录版和单文件版构建与自动验证。下载的 EXE SHA256 为 `2fdbe6ff34c637a01ebfb8739f7eb49e8ebffff5783757db64e563be7a007c4f`，与发布草稿一致。构建运行时为 Windows x64 Python 3.15.2 与 SQLite 3.53.4。[候选构建](https://github.com/NightingaleWK/aha/actions/runs/46386399646) · [GitHub 草稿](https://github.com/NightingaleWK/aha/releases/tag/untagged-48ebc50d47b5fe8fcb7d)
+GitHub 已完成确切候选源码的目录版和单文件版构建与自动验证。下载的 EXE SHA256 为 `2fdbe6ff34c637a01ebfb8739f7eb49e8ebffff5783757db64e563be7a007c4f`，与发布草稿一致。构建运行时为 Windows x64 Python 3.15.2 与 SQLite 3.53.4。[候选构建](https://github.com/NightingaleWK/aha/actions/runs/46386399646)
 
 同一份云端 EXE 通过本机原生运行、Chrome、Excel 和 A4 PDF 验收。浏览器一次同步分两批入账 15,003 条合成用量，核对默认日期顺序和批量隐藏／部分恢复。Excel 逐格核对逐笔和按日 CSV，A4 PDF 显示参考成本 0.0003915 USD。维护者实点托盘双击、右键打开与退出均通过，已复核运行描述符和端口清理。
 
 六项正式候选验收回执已合入可信 main，提交为 `05bf501345c4f8d215aad0b50cffe76023ee055a`。原候选 SHA 与资产保持相同。[验收回执 PR #22](https://github.com/NightingaleWK/aha/pull/22) · [发布工作流](https://github.com/NightingaleWK/aha/actions/runs/46389939924)
+
+## 正式发布结果
+
+v0.9.0 于 2026-11-30T17:30:07+08:00 公开。Git 标签指向候选源码 `5da1fa70fdb1970fa21315a18460902822a6cd41`。发布流程复用草稿中的已验收资产，公开下载的 EXE、构建信息和校验文件均逐字节核对。EXE 的 SHA256 为 `2fdbe6ff34c637a01ebfb8739f7eb49e8ebffff5783757db64e563be7a007c4f`。[GitHub Release v0.9.0](https://github.com/NightingaleWK/aha/releases/tag/v0.9.0) · [发布工作流](https://github.com/NightingaleWK/aha/actions/runs/46389939924)
+
+正式版 `aha-0.9.0-windows-x64.exe` 已放到实际 Windows 桌面，从该位置使用合成资料重新验证运行与退出。已清理本次发布剩余的合成资料、候选副本和隔离验收环境，约 200 MiB。清理后桌面副本 SHA256 与公开下载一致。
