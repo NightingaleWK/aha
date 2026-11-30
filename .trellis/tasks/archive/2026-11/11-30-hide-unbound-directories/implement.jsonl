@@ -1,0 +1,8 @@
+{"file":".trellis/spec/backend/index.md","reason":"后端目录和分层入口"}
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"本地 settings 持久化和写事务"}
+{"file":".trellis/spec/backend/project-association-contract.md","reason":"目录归属覆盖、旧项目和管理入口"}
+{"file":".trellis/spec/backend/recovery-and-device-contract.md","reason":"完整备份还原和旧资料边界"}
+{"file":".trellis/spec/frontend/local-web-contract.md","reason":"本机认证 HTTP 与页面目录边界"}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"勾选、反馈与原生组件焦点"}
+{"file":".trellis/spec/frontend/state-management.md","reason":"刷新、迟到响应和已保存状态"}
+{"file":".trellis/spec/backend/release-contract.md","reason":"中文变更说明与原生验证"}

@@ -1,0 +1,7 @@
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"原子保存、并发和旧资料兼容"}
+{"file":".trellis/spec/backend/project-association-contract.md","reason":"归属与费用行为回归"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"隔离资料、持久状态及原生验收"}
+{"file":".trellis/spec/frontend/quality-guidelines.md","reason":"HTTP、JS 和真实浏览器验证"}
+{"file":".trellis/spec/frontend/state-management.md","reason":"迟到响应、忙碌及刷新失败"}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"键盘、长目录与焦点验证"}
+{"file":".trellis/spec/backend/delivery-and-cleanup.md","reason":"桌面单文件交付、指纹及临时文件清理"}
