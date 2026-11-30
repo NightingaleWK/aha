@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 31
+- **Total Sessions**: 32
 - **Last Active**: 2026-11-30
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~847 | Active |
+| `journal-1.md` | ~869 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 32 | 2026-11-30 | 隐藏未绑定目录与 v0.9.0 验收 | `b974c7f475f4bd37142258aad41fc6703c7cb9ac` | `main` |
 | 31 | 2026-11-30 | 表格默认按日期降序 | `3bc39dae261bbefc762db287c5c43dbbc7422cb9` | `codex/default-date-sort` |
 | 30 | 2026-11-30 | 一键同步全部日志与进度提示 | `510c329` | `codex/sync-progress` |
 | 29 | 2026-11-26 | v0.8.0 发布验收与任务归档 | `ebb59d8`, `896536d`, `fe83f96` | `main` |
