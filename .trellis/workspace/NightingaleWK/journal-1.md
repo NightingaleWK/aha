@@ -793,3 +793,25 @@ v0.5.1已正式公开，发布源码f044119；功能PR11与发布PR12均合入ma
 ### Status
 
 [OK] **Completed**
+
+
+## Session 30: 一键同步全部日志与进度提示
+<!-- trellis-session: v=2 fp=6dc92e78837de5b7 -->
+
+**Date**: 2026-11-30
+**Task**: 一键同步全部日志与进度提示
+**Branch**: `codex/sync-progress`
+
+### Summary
+
+实现单次任务自动从已保存游标跨批读取和入账。验证 415 项 Windows 测试、92 项页面测试、原生 Directory 与 OneFile、桌面 EXE 双端同步和 Windows Chrome。清理本任务临时文件。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `510c329` | feat: 一次同步自动续读并显示进度 |
+
+### Status
+
+[OK] **Completed**
