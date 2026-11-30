@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0](https://github.com/NightingaleWK/aha/compare/v0.8.0...v0.9.0) (2026-11-30)
+
+
+### 新增功能
+
+* 一次同步自动续读并显示进度 ([510c329](https://github.com/NightingaleWK/aha/commit/510c3294959dbc2a8233a4e4862ed364eb5e343c))
+* 合并 v0.9.0 的目录整理、同步进度和日期排序 ([dcf5549](https://github.com/NightingaleWK/aha/commit/dcf55491da3dbdb997d42ceef3747fa09b9778fd))
+* 支持批量隐藏和恢复未绑定目录 ([b974c7f](https://github.com/NightingaleWK/aha/commit/b974c7f475f4bd37142258aad41fc6703c7cb9ac))
+
+
+### 问题修复
+
+* 日期表格默认最新在上 ([3bc39da](https://github.com/NightingaleWK/aha/commit/3bc39dae261bbefc762db287c5c43dbbc7422cb9))
+
 ## [0.8.0](https://github.com/NightingaleWK/aha/compare/v0.7.0...v0.8.0) (2026-11-25)
 
 
