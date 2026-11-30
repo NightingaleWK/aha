@@ -255,13 +255,15 @@ def _rows(
     parameters: list[Any],
     *,
     limit: int | None = None,
+    newest_first: bool = False,
 ) -> Iterator[sqlite3.Row]:
+    order = "DESC" if newest_first else "ASC"
     query = (
         "SELECT r.*,p.name AS project_name,o.content_hash AS override_hash "
         "FROM usage_records r LEFT JOIN projects p ON p.id=r.project_id "
         "LEFT JOIN overrides o ON o.record_key=r.record_key WHERE "
         + where
-        + " ORDER BY r.event_time,r.record_key"
+        + f" ORDER BY r.event_time {order},r.record_key {order}"
     )
     if limit is not None:
         query += " LIMIT ?"
@@ -422,7 +424,7 @@ def association_records(
         )
         _require_complete_metadata(truncated, normalized)
         where, parameters = _where(normalized, metadata)
-        signature = content_hash([normalized, revisions])
+        signature = content_hash([normalized, revisions, "event_time_desc"])
         if cursor:
             try:
                 decoded = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
@@ -434,11 +436,11 @@ def association_records(
                     or not isinstance(decoded[2], str)
                 ):
                     raise ValueError
-                where += " AND r.event_time>=? AND (r.event_time,r.record_key)>(?,?)"
+                where += " AND r.event_time<=? AND (r.event_time,r.record_key)<(?,?)"
                 parameters.extend([decoded[1], decoded[1], decoded[2]])
             except (ValueError, TypeError, IndexError, UnicodeError, binascii.Error):
                 raise AppError("invalid_cursor", "分页依据已变化，请重新查询。", 409) from None
-        page = list(_rows(connection, where, parameters, limit=size + 1))
+        page = list(_rows(connection, where, parameters, limit=size + 1, newest_first=True))
         has_more = len(page) > size
         unchecked = list(dict.fromkeys(
             row["session_id"] for row in page[:size]

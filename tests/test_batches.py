@@ -76,6 +76,34 @@ class BatchTests(unittest.TestCase):
         reopened, reopened_name = self.store.download(saved["id"], 1)
         self.assertEqual((reopened.read_bytes(), reopened_name), (original, filename))
 
+    def test_batch_list_is_ordered_by_active_revision_creation_time(self) -> None:
+        earlier = detail("earlier")
+        later = detail("later", created_at=earlier["created_at"] + 86400)
+        self.store.sync_data(source_data([earlier, later]), metadata(), trust="live")
+        with patch.object(self.store, "_now", return_value="2026-10-29T01:00:00+00:00"):
+            first = self.store.create_batch(
+                self.store.analyze("2026-10-26", "2026-10-26"), claim(), "first"
+            )
+            second = self.store.create_batch(
+                self.store.analyze("2026-10-27", "2026-10-27"), claim(), "second"
+            )
+        self.assertEqual(
+            [row["id"] for row in self.store.list_batches()], [second["id"], first["id"]]
+        )
+        with patch.object(self.store, "_now", return_value="2026-10-30T01:00:00+00:00"):
+            revised = self.store.create_batch(
+                frozen_analysis(self.store, first["id"]),
+                claim(purpose="补充用途"),
+                "revision",
+                first["id"],
+                expected_generation=first["generation"],
+                expected_active_version=1,
+            )
+        self.assertEqual(
+            [(row["id"], row["version"]) for row in self.store.list_batches()],
+            [(first["id"], revised["version"]), (second["id"], second["version"])],
+        )
+
     def test_frozen_revision_preserves_old_classification_and_package(self) -> None:
         project = self.store.save_project(None, "旧项目", "", ["/work/a"])["project"]
         first = self.store.create_batch(

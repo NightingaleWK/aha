@@ -154,6 +154,99 @@ main { padding: 34px 38px 40px; max-width: 1460px; margin: auto; min-width: 0; }
 .source-endpoint p { margin-top: 6px; font-size: var(--text-meta); line-height: 1.65; color: var(--muted); overflow-wrap: anywhere; }
 .source-endpoint .source-endpoint-error { color: var(--red); }
 .page > .sync-error { margin: 0 0 18px; overflow-wrap: anywhere; }
+.sync-progress-card {
+  --sync-background: #eef4eb;
+  --sync-border: #cbdcc9;
+  --sync-accent: #26644b;
+  --sync-track: #dbe8da;
+  --sync-icon: #e0ebdf;
+  padding: 16px 20px;
+  margin-bottom: 18px;
+  background: var(--sync-background);
+  border: 1px solid var(--sync-border);
+  border-radius: var(--radius);
+}
+.sync-progress-card[data-phase=paused] {
+  --sync-background: var(--surface-muted);
+  --sync-border: var(--line);
+  --sync-accent: #536353;
+  --sync-track: #e1e5da;
+  --sync-icon: #e5e8df;
+}
+.sync-progress-card[data-phase=blocked] {
+  --sync-background: #faf3e4;
+  --sync-border: #ebd9ac;
+  --sync-accent: var(--amber);
+  --sync-track: #f1e3c5;
+  --sync-icon: #f1e4c9;
+}
+.sync-progress-heading { display: flex; align-items: center; gap: 12px; }
+.sync-progress-icon {
+  width: 40px; height: 40px; flex: 0 0 40px; display: grid; place-items: center;
+  border-radius: 50%; color: var(--sync-accent); background: var(--sync-icon);
+}
+.sync-progress-icon::before {
+  content: ""; width: 13px; height: 13px; border: 2px solid #9ebba7;
+  border-top-color: currentColor; border-radius: 50%; animation: sync-spin 1.25s linear infinite;
+}
+@keyframes sync-spin { to { transform: rotate(360deg); } }
+.sync-progress-card[data-phase=complete] .sync-progress-icon::before {
+  width: 9px; height: 5px; border: solid currentColor; border-width: 0 0 2px 2px;
+  border-radius: 0; transform: translateY(-1px) rotate(-45deg); animation: none;
+}
+.sync-progress-card[data-phase=paused] .sync-progress-icon::before {
+  width: 6px; height: 12px; border: solid currentColor; border-width: 0 2px;
+  border-radius: 0; animation: none;
+}
+.sync-progress-card[data-phase=blocked] .sync-progress-icon::before {
+  content: "!"; display: grid; place-items: center; width: 17px; height: 17px;
+  border: 1px solid; font-size: var(--text-meta); font-weight: 700; line-height: 1; animation: none;
+}
+.sync-progress-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sync-progress-copy > p { margin-top: 2px; font-size: var(--text-label); }
+.sync-progress-number { margin-left: auto; color: var(--sync-accent); text-align: right; white-space: nowrap; }
+.sync-progress-number strong { display: block; font-size: 1.75rem; line-height: 1; font-variant-numeric: tabular-nums; }
+.sync-progress-percent-unit { margin-left: 2px; font-size: var(--text-label); }
+.sync-progress-number > span { display: block; margin-top: 3px; color: var(--muted); font-size: var(--text-meta); }
+.sync-progress-meter {
+  height: 8px; margin-top: 13px; overflow: hidden; border-radius: 10px; background: var(--sync-track);
+}
+.sync-progress-meter > span {
+  display: block; position: relative; width: var(--read-percent, 0%); height: 100%; overflow: hidden;
+  border-radius: inherit; background: var(--sync-accent); transition: width 200ms var(--ease);
+}
+.sync-progress-card[data-phase=reading] .sync-progress-meter > span::after {
+  content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, #fff4, transparent);
+  background-size: 90px 100%; background-repeat: no-repeat; animation: sync-sweep 2.9s linear infinite;
+}
+@keyframes sync-sweep {
+  from { background-position: -90px 0; }
+  to { background-position: calc(100% + 90px) 0; }
+}
+.sync-progress-meter:not([aria-valuenow]) > span { width: 27%; animation: sync-inventory 1.6s ease-in-out infinite; }
+@keyframes sync-inventory {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(380%); }
+}
+.sync-progress-measures, .sync-progress-footer {
+  display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 5px 14px;
+  color: var(--muted); font-size: var(--text-meta); font-variant-numeric: tabular-nums;
+}
+.sync-progress-measures { margin-top: 5px; }
+#sync-progress-size { color: var(--sync-accent); font-weight: 650; }
+.sync-progress-footer { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--sync-border); }
+.sync-progress-footer > span { min-width: 0; overflow-wrap: anywhere; }
+.sync-progress-sources { display: flex; flex-wrap: wrap; gap: 4px 13px; }
+.sync-progress-source { display: inline-flex; gap: 6px; align-items: baseline; }
+.sync-progress-source::before {
+  content: ""; width: 6px; height: 6px; flex: 0 0 6px;
+  transform: translateY(-1px); border-radius: 50%; background: #87927f;
+}
+.sync-progress-source[data-kind=success]::before { background: #45835d; }
+.sync-progress-source[data-kind=warning]::before { background: #ad7e32; }
+.sync-progress-card[data-compact=true] { padding-block: 10px; }
+.sync-progress-card[data-compact=true] .sync-progress-icon { width: 32px; height: 32px; flex-basis: 32px; }
+.sync-progress-card[data-compact=true] h2 { font-size: var(--text-body); }
 .page-heading-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .history-note { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; padding: 14px 17px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-muted); }
 .history-note p { line-height: 1.65; }
@@ -338,10 +431,14 @@ td .subline { display: block; font-size: var(--text-meta); color: var(--muted); 
 #association-preview-warnings { margin-top: 18px; }
 #association-heading { scroll-margin-top: 16px; }
 .metadata-panel .directory-summary { padding: 18px 22px 0; font-size: var(--text-table); color: var(--muted); }
+.directory-actions { padding: 10px 22px 0; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.hidden-directories { border-top: 1px solid var(--line); }
 .directory-list { max-height: 400px; overflow: auto; padding: 10px 22px 20px; }
 .directory-row { display: flex; justify-content: space-between; gap: 18px; border-bottom: 1px solid #e8edf3; padding: 13px 0; font-size: var(--text-table); }
+.directory-row label { display: flex; align-items: flex-start; min-width: 0; gap: 10px; cursor: pointer; }
+.directory-row input { flex: 0 0 auto; margin: 3px 0 0; }
 .directory-row code { font-size: var(--text-meta); overflow-wrap: anywhere; }
-.directory-row span { font-size: var(--text-meta); color: var(--muted); white-space: nowrap; }
+.directory-row span { font-size: var(--text-meta); color: var(--muted); overflow-wrap: anywhere; }
 .metadata-help { padding: 0 22px 22px; max-width: none; }
 .status { display: inline-block; border-radius: 5px; font-size: var(--text-meta); padding: 4px 9px; font-weight: 500; white-space: nowrap; }
 .status.draft { background: #edf1f6; color: #40546c; }
@@ -485,6 +582,11 @@ td .subline { display: block; font-size: var(--text-meta); color: var(--muted); 
   .page-heading { gap: 8px 12px; margin-bottom: 17px; }
   .page-heading h1 { font-size: 1.65rem; }
   .sync-details-body { left: 0; right: auto; }
+  .sync-progress-card { padding: 13px 14px; }
+  .sync-progress-heading { gap: 9px; }
+  .sync-progress-icon { width: 34px; height: 34px; flex-basis: 34px; }
+  .sync-progress-copy h2 { font-size: var(--text-body); }
+  .sync-progress-number strong { font-size: 1.4rem; }
   .filter-panel { padding: 12px; }
   .filter-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .trend-panel { min-height: 232px; padding: 15px 13px 13px; }
@@ -497,6 +599,7 @@ td .subline { display: block; font-size: var(--text-meta); color: var(--muted); 
   .tab { padding: 6px 7px; }
   .directory-row { flex-direction: column; gap: 6px; }
   .metadata-panel .directory-summary { padding: 18px 18px 0; }
+  .directory-actions { padding-inline: 18px; }
   .directory-list { padding: 10px 18px 20px; }
   .metadata-help { padding: 0 18px 20px; }
   .dialog { padding: 22px; }
@@ -520,6 +623,9 @@ td .subline { display: block; font-size: var(--text-meta); color: var(--muted); 
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  .sync-progress-meter:not([aria-valuenow]) > span {
+    width: 100%; background: repeating-linear-gradient(115deg, var(--sync-track) 0 8px, var(--sync-accent) 8px 10px);
+  }
 }
 
 .history-details { max-width: none; padding: 20px 22px; }

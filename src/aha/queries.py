@@ -34,6 +34,7 @@ TOKENS = (
     "total_tokens",
 )
 TREND_MAX_POINTS = 31
+DIRECTORY_LIST_LIMIT = 1000
 
 
 def validate_analysis(
@@ -668,7 +669,11 @@ def _cursor_decode(value: str | None, analysis: dict[str, Any], kind: str) -> di
         return {}
     try:
         parsed = json.loads(base64.urlsafe_b64decode(value.encode()).decode())
-        if parsed["selection"] != analysis["selection_hash"] or parsed["kind"] != kind:
+        if (
+            parsed["selection"] != analysis["selection_hash"]
+            or parsed["kind"] != kind
+            or (kind != "models" and parsed.get("order") != "desc")
+        ):
             raise ValueError
         return dict(parsed)
     except (ValueError, KeyError, TypeError, UnicodeError) as exc:
@@ -676,16 +681,15 @@ def _cursor_decode(value: str | None, analysis: dict[str, Any], kind: str) -> di
 
 
 def _cursor_encode(analysis: dict[str, Any], kind: str, values: list[Any], direction: str) -> str:
-    return base64.urlsafe_b64encode(
-        canonical_bytes(
-            {
-                "selection": analysis["selection_hash"],
-                "kind": kind,
-                "values": values,
-                "direction": direction,
-            }
-        )
-    ).decode()
+    state = {
+        "selection": analysis["selection_hash"],
+        "kind": kind,
+        "values": values,
+        "direction": direction,
+    }
+    if kind != "models":
+        state["order"] = "desc"
+    return base64.urlsafe_b64encode(canonical_bytes(state)).decode()
 
 
 def _daily_view(analysis: dict[str, Any], day: str) -> dict[str, Any]:
@@ -744,15 +748,15 @@ def analysis_details(
             ):
                 raise AppError("invalid_cursor", "分页依据无效。", 409)
             # SQLite may choose the scalar date bound as its index seek and then
-            # test the tuple for every earlier row. Tighten that existing bound
+            # test the tuple for every skipped row. Tighten that existing bound
             # to the cursor second; the tuple still orders keys within a second.
             if backwards:
-                parameters[1] = min(parameters[1], values[0] + 1)
-            else:
                 parameters[0] = max(parameters[0], values[0])
-            where += " AND (r.event_time,r.record_key)" + ("<" if backwards else ">") + "(?,?)"
+            else:
+                parameters[1] = min(parameters[1], values[0] + 1)
+            where += " AND (r.event_time,r.record_key)" + (">" if backwards else "<") + "(?,?)"
             parameters.extend(values)
-        order = "DESC" if backwards else "ASC"
+        order = "ASC" if backwards else "DESC"
         raw = connection.execute(
             f"""SELECT r.*,v.payload_json,p.name AS project_name FROM usage_records r
             JOIN usage_versions v ON v.id=r.version_id
@@ -789,8 +793,11 @@ def analysis_details(
 
 
 def _aggregate_sql(
-    analysis: dict[str, Any], kind: str, state: dict[str, Any] | None = None
+    analysis: dict[str, Any], kind: str, state: dict[str, Any] | None = None,
+    *, newest_first: bool = False,
 ) -> tuple[str, list[Any], list[str]]:
+    backwards = bool(state and state.get("direction") == "previous")
+    descending = not newest_first if backwards else newest_first
     raw = bool(analysis.get("target_batch_id"))
     if not raw and (kind == "models" or time_ranges.from_analysis(analysis).partial_days()):
         source, parameters = _statistics_source(analysis, daily=kind == "daily")
@@ -818,7 +825,7 @@ def _aggregate_sql(
         if (not isinstance(values, list) or len(values) != len(columns)
                 or not all(isinstance(v, str) for v in values)):
             raise AppError("invalid_cursor", "分页依据无效。", 409)
-        operator = "<" if state.get("direction") == "previous" else ">"
+        operator = "<" if descending else ">"
         where += (f" AND ({fields}){operator}(" + ",".join("?" for _ in columns) + ")")
         parameters.extend(values)
     aggregates = ",".join(f"integer_sum({key}) AS {key}" for key in TOKENS)
@@ -829,8 +836,8 @@ def _aggregate_sql(
         decimal_sum(total_cost_usd) AS total_cost_usd,
         integer_sum({unpriced}) AS unpriced_count,{aggregates}
         FROM {source} WHERE {where} GROUP BY {fields} ORDER BY """
-    order = " DESC" if state and state.get("direction") == "previous" else " ASC"
-    sql += ",".join(column + order for column in columns)
+    order = "DESC" if descending else "ASC"
+    sql += ",".join(f"{column} {order}" for column in columns)
     return sql, parameters, columns
 
 
@@ -842,7 +849,7 @@ def _aggregate_row(row: sqlite3.Row, names: dict[str, str], kind: str) -> dict[s
 
 def _aggregate_page(store: Store, connection: sqlite3.Connection, analysis: dict[str, Any],
                     state: dict[str, Any], size: int, kind: str) -> dict[str, Any]:
-    sql, parameters, columns = _aggregate_sql(analysis, kind, state)
+    sql, parameters, columns = _aggregate_sql(analysis, kind, state, newest_first=kind == "daily")
     raw = connection.execute(sql + " LIMIT ?", [*parameters, size + 1]).fetchall()
     more, raw = len(raw) > size, raw[:size]
     backwards = state.get("direction") == "previous"
@@ -880,6 +887,16 @@ def iter_analysis_daily(store: Store, analysis: dict[str, Any],
             yield _aggregate_row(row, names, "daily")
 
 
+def directory_session_counts(
+    connection: sqlite3.Connection, *, limit: int = -1,
+) -> sqlite3.Cursor:
+    return connection.execute(
+        "SELECT cwd AS path,COUNT(*) AS session_count FROM sessions"
+        " WHERE status='matched' AND cwd IS NOT NULL GROUP BY cwd ORDER BY cwd LIMIT ?",
+        (limit,),
+    )
+
+
 def ledger_status(store: Store) -> dict[str, Any]:
     with store.read_connection() as connection:
         counts = connection.execute(
@@ -903,11 +920,7 @@ def ledger_status(store: Store) -> dict[str, Any]:
         ).fetchone()
         directories = [
             dict(row)
-            for row in connection.execute(
-                "SELECT cwd AS path,COUNT(*) AS session_count FROM sessions WHERE"
-                " status='matched' AND cwd IS NOT NULL GROUP BY cwd ORDER BY cwd "
-                "LIMIT 1000"
-            )
+            for row in directory_session_counts(connection, limit=DIRECTORY_LIST_LIMIT)
         ]
         metadata = connection.execute(
             "SELECT COUNT(*),COALESCE(SUM(status='matched'),0) FROM sessions"

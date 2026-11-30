@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import zstandard
 
-from aha.codex_sessions import CodexSource, NativeUsage, probe_source, scan_source
+from aha.codex_sessions import CodexSource, NativeUsage, ScanPlan, probe_source, scan_source
 from aha.domain import AppError, fresh_input, normalize_row
 
 THREAD = "019aa0bf-0730-7000-8000-000000000001"
@@ -88,15 +88,135 @@ class CodexSessionTests(unittest.TestCase):
         self.directory.mkdir()
         self.cursors: dict[str, dict[str, Any]] = {}
 
-    def scan(self, *, cancel: threading.Event | None = None) -> tuple[
+    def scan(
+        self, *, cancel: threading.Event | None = None, plan: ScanPlan | None = None,
+    ) -> tuple[
         list[NativeUsage], dict[str, Any]
     ]:
         events: list[NativeUsage] = []
         receipt = scan_source(
             CodexSource("windows", str(self.root)), self.cursors.get, events.append,
-            self.cursors.__setitem__, cancel=cancel,
+            self.cursors.__setitem__, cancel=cancel, plan=plan,
         )
         return events, receipt
+
+    def test_plan_excludes_later_bytes_and_files_then_resumes_without_replay(self) -> None:
+        original = (
+            _header() + _context() + _response("resp_one", 1)
+            + _response("resp_two", 2, FOLLOWUP) + _response("resp_three", 3, AFTER)
+        )
+        path = self.directory / "rollout-new.jsonl"
+        path.write_bytes(original)
+        reported: list[tuple[int, int]] = []
+        plan = ScanPlan(on_read=lambda read, total: reported.append((read, total)))
+        with patch("aha.codex_sessions.MAX_FILE_EVENTS", 2):
+            first, receipt = self.scan(plan=plan)
+            self.assertTrue(plan.has_more)
+            self.assertEqual(receipt["issues"], {"scan_limit": 1})
+            self.assertEqual(len(first), 2)
+            self.assertLess(plan.read_bytes, len(original))
+            with path.open("ab") as stream:
+                stream.write(_response("resp_four", 4, AFTER))
+            (self.directory / "rollout-later.jsonl").write_bytes(
+                _header(FORK) + _context() + _response("resp_fork", 1, thread=FORK)
+            )
+            second, receipt = self.scan(plan=plan)
+        self.assertFalse(plan.has_more)
+        self.assertEqual(receipt["coverage"], "complete")
+        self.assertEqual(receipt["files"], 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(plan.read_bytes, len(original))
+        self.assertEqual(reported[0], (0, len(original)))
+        self.assertEqual(reported[-1], (len(original), len(original)))
+        self.assertEqual(reported, sorted(reported))
+        self.assertEqual(self.cursors["sessions/rollout-new.jsonl"]["offset"], len(original))
+        later, receipt = self.scan(plan=ScanPlan(on_read=lambda *_: None))
+        self.assertEqual(len(later), 2)
+        self.assertEqual(len({event.event_id for event in first + second + later}), 5)
+        self.assertEqual(receipt["coverage"], "complete")
+
+    def test_plan_carries_durable_issues_once_across_batches(self) -> None:
+        (self.directory / "z-first.jsonl").write_bytes(
+            _header() + _context() + b"broken\n" + _response("resp_one", 1)
+            + _response("resp_two", 2, FOLLOWUP)
+        )
+        (self.directory / "a-last.jsonl").write_bytes(
+            _header(FORK) + _context() + _response("resp_fork", 1, thread=FORK)
+        )
+        plan = ScanPlan(on_read=lambda *_: None)
+        with patch("aha.codex_sessions.MAX_FILE_EVENTS", 1):
+            for _ in range(3):
+                _, receipt = self.scan(plan=plan)
+                self.assertTrue(plan.has_more)
+                self.assertEqual(receipt["issues"], {"invalid_line": 1, "scan_limit": 1})
+            _, receipt = self.scan(plan=plan)
+        self.assertFalse(plan.has_more)
+        self.assertEqual(receipt["coverage"], "partial")
+        self.assertEqual(receipt["files"], 2)
+        self.assertEqual(receipt["issues"], {"invalid_line": 1})
+
+    def test_plan_moves_through_the_byte_limit_and_clears_it_after_finishing(self) -> None:
+        body = _line("response_item", {"body": "padding" * 200})
+        data = _header() + _context() + _response("resp_one", 1) + body * 10
+        data += _response("resp_two", 2, FOLLOWUP)
+        (self.directory / "rollout.jsonl").write_bytes(data)
+        plan = ScanPlan(on_read=lambda *_: None)
+        positions = [0]
+        events = []
+        with (
+            patch("aha.codex_sessions.MAX_SOURCE_BYTES", 8192),
+            patch("aha.codex_sessions.ANCHOR_BYTES", 128),
+        ):
+            for _ in range(4):
+                batch, receipt = self.scan(plan=plan)
+                events.extend(batch)
+                positions.append(plan.read_bytes)
+                if not plan.has_more:
+                    break
+                self.assertEqual(receipt["issues"], {"scan_limit": 1})
+        self.assertEqual(receipt["coverage"], "complete")
+        self.assertEqual(len(events), 2)
+        self.assertGreater(len(positions), 2)
+        self.assertEqual(positions[-1], len(data))
+        self.assertEqual(positions, sorted(set(positions)))
+        unchanged = ScanPlan(on_read=lambda *_: None)
+        _, receipt = self.scan(plan=unchanged)
+        self.assertEqual(unchanged.total_bytes, 0)
+        self.assertEqual(receipt["bytes_read"], 0)
+
+    def test_plan_stops_after_budget_without_a_resumable_line(self) -> None:
+        data = _header() + _context() + _response("resp_one", 1)
+        (self.directory / "rollout.jsonl").write_bytes(data)
+        plan = ScanPlan(on_read=lambda *_: None)
+        with patch("aha.codex_sessions.MAX_SOURCE_BYTES", 32):
+            rows, receipt = self.scan(plan=plan)
+        self.assertEqual(rows, [])
+        self.assertFalse(plan.has_more)
+        self.assertEqual(plan.total_bytes, len(data))
+        self.assertEqual(plan.read_bytes, 0)
+        self.assertEqual(receipt["coverage"], "partial")
+        self.assertEqual(receipt["issues"], {"scan_limit": 1, "scan_stalled": 1})
+        rows, receipt = self.scan(plan=ScanPlan(on_read=lambda *_: None))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(receipt["coverage"], "complete")
+
+    def test_plan_keeps_archive_byte_progress_until_archive_is_verified(self) -> None:
+        raw = (
+            _header() + _context() + _response("resp_one", 1)
+            + _response("resp_two", 2, FOLLOWUP) + _response("resp_three", 3, AFTER)
+        )
+        archive = zstandard.ZstdCompressor().compress(raw)
+        (self.directory / "rollout.jsonl.zst").write_bytes(archive)
+        plan = ScanPlan(on_read=lambda *_: None)
+        with patch("aha.codex_sessions.MAX_FILE_EVENTS", 2):
+            first, _ = self.scan(plan=plan)
+            self.assertTrue(plan.has_more)
+            self.assertEqual(plan.read_bytes, 0)
+            second, receipt = self.scan(plan=plan)
+        self.assertEqual(len(first + second), 3)
+        self.assertEqual(plan.read_bytes, len(archive))
+        self.assertFalse(plan.has_more)
+        self.assertEqual(receipt["coverage"], "complete")
 
     def test_explicit_receipt_and_cumulative_pair_are_one_request(self) -> None:
         path = self.directory / "rollout.jsonl"

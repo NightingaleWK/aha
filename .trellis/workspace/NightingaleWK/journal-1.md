@@ -793,3 +793,55 @@ v0.5.1已正式公开，发布源码f044119；功能PR11与发布PR12均合入ma
 ### Status
 
 [OK] **Completed**
+
+
+## Session 30: 一键同步全部日志与进度提示
+<!-- trellis-session: v=2 fp=6dc92e78837de5b7 -->
+
+**Date**: 2026-11-30
+**Task**: 一键同步全部日志与进度提示
+**Branch**: `codex/sync-progress`
+
+### Summary
+
+实现单次任务自动从已保存游标跨批读取和入账。验证 415 项 Windows 测试、92 项页面测试、原生 Directory 与 OneFile、桌面 EXE 双端同步和 Windows Chrome。清理本任务临时文件。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `510c329` | feat: 一次同步自动续读并显示进度 |
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 31: 表格默认按日期降序
+<!-- trellis-session: v=2 fp=62100de360e19d21 -->
+
+**Date**: 2026-11-30
+**Task**: 表格默认按日期降序
+**Branch**: `codex/default-date-sort`
+
+### Summary
+
+修复用量明细、每日汇总、历史资料归属和报销列表的默认排序，Windows 桌面单文件已交付。用户确认任务归档，改动积累到下一版。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3bc39dae261bbefc762db287c5c43dbbc7422cb9` | fix: 日期表格默认最新在上 |
+
+### Testing
+
+- [OK] 417 项 Python 测试、92 项页面状态测试和 Windows 桌面成品浏览器验收通过。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 与一键同步自动续批和进度展示一起评估 v0.9.0。

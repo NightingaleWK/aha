@@ -16,10 +16,12 @@
 | `GET /api/codex-sources` | `sources`、`windows_default`、`distributions` 和 `history_default_since` |
 | `POST /api/codex-sources` | `{kind,root,distribution?,since?}`。校验后确认并返回 `sources`，不会隐式同步 |
 | `POST /api/sync` | `{trigger?}`，值为 `startup` 或 `manual`，默认手动，返回异步 job |
-| `GET /api/sync/{job}` | `running/completed/failed/needs_review/cancelled` 与逐端结果，只有 running 继续轮询 |
+| `GET /api/sync/{job}` | `running/completed/failed/needs_review/cancelled` 与逐端进度和结果，只有 running 继续轮询 |
 | `POST /api/sync/{job}/cancel` | 请求有限后台作业取消，轮询终态确认结果 |
 | `POST /api/session-metadata` | 使用已确认本机 Codex 根刷新旧台账的目录依据 |
 | `GET /api/projects` | 项目配置与分类 revision |
+| `GET /api/projects/directories` | 项目目录视图，含可见、已保存项目目录、已隐藏设置及显示修订 |
+| `POST /api/projects/directories/visibility` | 批量隐藏或恢复，见 [目录显示设置](../backend/project-association-contract.md#9-目录显示设置) |
 | `POST /api/projects/preview`、`/api/projects/apply` | 目录草稿→整体影响→一次确认，原子保存配置和历史，见[目录整体合同](../backend/project-association-contract.md#8-已确认目录的整体归属合同) |
 | `POST /api/projects`、`/api/projects/{id}` | 旧兼容路径，目录变更须先预览确认；仅允许不改目录的元信息更新 |
 | POST /api/assignments | project_id 和 keys 或 session_ids，目标是逐笔用量 |
@@ -53,13 +55,17 @@
 
 `api()` 统一 same-origin Cookie、JSON 与 X-AHA-CSRF；Cookie 按端口命名。启动 URL 与 runtime 凭证不得进入业务链接、日志或导出。
 
-同步与普通操作分别使用 syncBusy 与 busy。本地查询在后台读取期间继续可用。job 的 `sources` 逐端报告本次尝试，运行前保留绑定及先前成功时间。任一端完成发布即使另一个端随后失败或取消，页面也要失效旧预览。页面刷新时，最近任务的来源种类、根目录、发行版和起日均须匹配当前绑定。配置改变后保留台账和对应来源的历史结果，忽略旧绑定的迟到轮询。
+同步与普通操作分别使用 syncBusy 与 busy。本地查询在后台读取期间继续可用。job 的 `sources` 逐端报告本次尝试，运行前保留绑定及先前成功时间。一次 job 自动续批。任一批发布后若资料变化，即使随后失败或取消，页面也要失效旧预览。页面刷新时，最近任务的来源种类、根目录、发行版和起日均须匹配当前绑定。配置改变后保留台账和对应来源的历史结果，忽略旧绑定的迟到轮询。
 
 每端 `sources` 有 `kind`、`root`、`distribution`、`since`、`configured` 和 `status`。成功时间为 `last_success_at`，当前 `result` 可含 `coverage_from`、`coverage_through`、`issues` 与新增/核对计数。日期采用北京时间，失败仍可在 `last_success_range` 查看最近成功范围。
+
+作业端点可带 `progress` 对象。字段 `phase` 为 `inventory/reading/committing/complete/paused/blocked`，`batch` 从 1 起，`read_bytes`、`committed_bytes` 和 `total_bytes` 以字节计，`total_bytes=null` 表示正在确定范围。读取进度与已提交 `new_count` 分开。处于入账阶段仍为运行中，终态按覆盖和实际提交结果呈现。轮询可用累计的 `source.result.data_revision` 判断先前批次的数据变化。
 
 设置时 `kind` 为 `windows` 或 `wsl`，WSL 必须明确选择发行版，空根按当前环境发现。起日 `since` 是北京时间 `YYYY-MM-DD`（含该日），空字符串读取全部历史。旧台账初次确认默认使用最后一个已有历史日，修改起日时重扫并按稳定事件去重。设置弹窗、发现、保存与同步互有独立的请求身份。
 
 明细、历史汇总、每日和模型使用游标，固定每页50条；游标绑定分析 revision 与筛选。total 可能为 null，此时显示本页数量并依据 next_cursor 导航，不猜总页数。切换标签、筛选或重新分析清选择；同标签翻页允许跨页勾选。导出使用完整分析范围，不只导出可见页。
+
+明细和归属记录按事件时间及记录键降序，每日表按日期、项目 ID 和模型降序，模型表按模型名升序。日期表的分页游标绑定排序，旧升序游标返回 `invalid_cursor`。报销列表按当前版本的创建时间降序，创建时间相同按编号降序。
 
 来源、目录规则、人工归属、筛选、占用或数据 revision 改变后清当前预览、选择和保存身份。服务端返回 analysis_expired/data_changed/classification_changed/availability_changed/usage_claimed 等权威失效时，也须清打开的 current 修订分析并禁保存。frozen 修订仍以原冻结依据为准。
 

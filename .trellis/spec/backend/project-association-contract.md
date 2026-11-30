@@ -173,3 +173,58 @@ preview = store.preview_project_binding({
 })
 store.apply_project_binding(preview["preview_id"], idempotency_key)
 ```
+
+## 9. 目录显示设置
+
+### 范围
+
+项目管理的工作目录清单和新建／编辑项目的目录候选共用 [项目目录视图](../../../src/aha/project_directories.py)。用量、费用、历史查询、已确认归属、报销占用和冻结原包继续使用台账事实。
+
+### 签名
+
+```text
+GET /api/projects/directories
+  → visibility_revision, directories, configured_directories, hidden_directories,
+    directories_truncated, project_names
+POST /api/projects/directories/visibility
+  {action: "hide" | "restore", paths: list[str], expected_revision: int}
+  → {visibility_revision: int, changed_count: int}
+settings["project_directory_visibility"] = {"revision": int, "hidden": {规范键: 显示路径}}
+```
+
+### 持久化与资格
+
+- 缺省设置为版本 0、空映射。完整备份随库保留，使用现有 schema 和备份格式。保存成功只提交该设置，分析、归属与占用修订以及对应预览身份保持有效。
+- 按 `canonical_path` 合并等价目录和会话数，完整路径的显示设置独立于父子路径。会话目录来自已匹配的 `sessions.cwd`。可见目录应用隐藏后最多显示 1,000 项，并带截断标记。已隐藏设置与项目已配置目录独立读取，便于恢复缺少会话的路径及编辑既有项目。
+- 所有隐藏请求在同一写事务内核对当前项目目录规则和存在的目录。项目父目录覆盖的路径也属于项目。显式绑定或上级绑定使目录正常显示，已有隐藏设置仍可清除。解除归属后继续应用仍保存的设置。
+- 读写沿用认证、同源和 CSRF 边界。路径数组支持 1 至 1,000 项和既有绝对路径校验，整体沿用 2 MiB JSON 上限。单次成功更新最多推进一次显示修订，已满足当前状态且仍符合资格的重试返回零变化。
+
+### 校验与错误
+
+| 场景 | 结果 |
+| --- | --- |
+| 非法动作、路径或修订类型 | `invalid_directory_visibility` 或 `invalid_directory`，整批保留原状态 |
+| 过期修订且会改变当前设置 | `stale_directory_visibility`，409，重新读取目录 |
+| 隐藏的目标已被项目覆盖或已离开识别范围 | `directory_not_hideable`，409，整批保留原状态 |
+| 恢复已保存但暂时缺少会话或已绑定的目录 | 清除对应隐藏设置 |
+
+### 场景
+
+- 正常场景为一次隐藏多个未绑定目录，再选其中部分恢复。两处候选界面使用同一份确认后的目录结果。
+- 基础场景为打开旧资料、同步新增会话或还原完整备份，显示按随库保存的设置计算。
+- 错误场景为重试隐藏已经由另一客户端绑定的目录，即使旧设置仍有该路径也须在事务内检查归属并反馈冲突。
+
+### 验证
+
+`test_project_directories` 覆盖别名、父子路径、无会话时恢复、截断、重启、备份、并发归属及重复请求，并比对精确费用、记录归属和原包。HTTP、页面状态和 Windows 实际浏览器分别验证认证边界、原预览可用、异步刷新、勾选焦点及两处目录可见性。
+
+### 实现示例
+
+```python
+# 错误做法会把显示偏好带入费用主体。
+visible_rows = [row for row in rows if row["cwd"] not in hidden_paths]
+
+# 项目候选读取显示视图，费用仍使用完整台账查询。
+directories = store.project_directories()
+summary = store.analyze(start_date, end_date, project_id, availability_mode="all")
+```

@@ -1,0 +1,8 @@
+{
+  "id": "hide-unbound-directories",
+  "kind": "feature",
+  "title": "批量隐藏或恢复未绑定目录",
+  "description": "在项目管理中收起暂时用不到的工作目录，让新建和编辑项目的候选更清楚。随时可在已隐藏目录中恢复，历史用量和费用仍可查询。",
+  "highlight": false,
+  "upgrade_notes": []
+}

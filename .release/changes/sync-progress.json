@@ -1,0 +1,8 @@
+{
+  "id": "sync-progress",
+  "kind": "feature",
+  "title": "一次同步自动读完本次日志",
+  "description": "启动 aha 或点击「立即同步」后，Windows 与 WSL 的日志会自动分批读取和入账。首页显示读取量、当前批次和已入账条数。停止后已入账的用量会保留，下次同步从保存的位置继续。",
+  "highlight": true,
+  "upgrade_notes": []
+}

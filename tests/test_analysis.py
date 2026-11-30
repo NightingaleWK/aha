@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -13,7 +14,7 @@ from test_storage_helpers import claim, detail, metadata, rollup, source_data
 
 from aha import ledger
 from aha.decimal_sql import DecimalSum, IntegerSum
-from aha.domain import AppError
+from aha.domain import AppError, canonical_bytes, record_key
 from aha.queries import _cursor_encode, _excluded_groups
 from aha.storage import Store
 
@@ -52,15 +53,22 @@ class LocalAnalysisTests(unittest.TestCase):
         self.assertEqual(result["summary"]["fresh_input_tokens"], 20 + 15 + 120)
         self.assertEqual(result["summary"]["total_tokens"], 20 + 15 + 120 + 3 * (10 + 100 + 5))
 
-    def test_keyset_pages_same_second_are_lossless_and_reversible(self) -> None:
-        self.store.sync_data(source_data([detail(str(n)) for n in range(121)]))
-        analysis = self.store.analyze("2026-10-26", "2026-10-26")
+    def test_keyset_pages_are_newest_first_and_reversible_with_same_second_ties(self) -> None:
+        start = detail()["created_at"]
+        rows = [detail(str(n), created_at=start + (n // 60) * 86400) for n in range(121)]
+        self.store.sync_data(source_data(rows))
+        analysis = self.store.analyze("2026-10-26", "2026-10-28")
         first = self.store.analysis_details(analysis)
         second = self.store.analysis_details(analysis, cursor=first["next_cursor"])
         third = self.store.analysis_details(analysis, cursor=second["next_cursor"])
         self.assertEqual([len(p["rows"]) for p in (first, second, third)], [50, 50, 21])
-        keys = [r["record_key"] for p in (first, second, third) for r in p["rows"]]
-        self.assertEqual(len(set(keys)), 121)
+        keys = [
+            (row["created_at"], row["record_key"])
+            for page in (first, second, third) for row in page["rows"]
+        ]
+        self.assertEqual(
+            keys, sorted(((row["created_at"], record_key(row)) for row in rows), reverse=True)
+        )
         back = self.store.analysis_details(analysis, cursor=third["previous_cursor"])
         self.assertEqual(
             [r["record_key"] for r in back["rows"]], [r["record_key"] for r in second["rows"]]
@@ -76,6 +84,18 @@ class LocalAnalysisTests(unittest.TestCase):
         other = self.store.analyze("2026-10-25", "2026-10-26")
         with self.assertRaises(AppError):
             self.store.analysis_details(other, cursor=cursor)
+        row = detail("0")
+        for kind, boundary in (
+            ("detail", [row["created_at"], record_key(row)]),
+            ("daily", ["2026-10-26", "", row["model"]]),
+        ):
+            legacy = base64.urlsafe_b64encode(canonical_bytes({
+                "selection": analysis["selection_hash"], "kind": kind, "values": boundary,
+                "direction": "next",
+            })).decode()
+            with self.subTest(kind=kind), self.assertRaises(AppError) as failure:
+                self.store.analysis_details(analysis, cursor=legacy, kind=kind)
+            self.assertEqual(failure.exception.code, "invalid_cursor")
         self.store.save_project(None, "project", "", [])
         with self.assertRaises(AppError) as error:
             self.store.analysis_details(analysis, cursor=cursor)
@@ -97,7 +117,7 @@ class LocalAnalysisTests(unittest.TestCase):
         with self.store.read_connection() as connection:
             boundary = connection.execute(
                 "SELECT event_time,record_key FROM usage_records WHERE event_time=? "
-                "ORDER BY record_key LIMIT 1", (midnight + 2250,),
+                "ORDER BY record_key DESC LIMIT 1", (midnight + 250,),
             ).fetchone()
         cursor = _cursor_encode(analysis, "detail", list(boundary), "next")
         original_reader = self.store.read_connection
@@ -121,12 +141,14 @@ class LocalAnalysisTests(unittest.TestCase):
             back = self.store.analysis_details(analysis, cursor=second["previous_cursor"])
             back_work = instructions
         self.assertEqual(len(deep["rows"]), 50)
-        self.assertTrue(all(row["created_at"] >= midnight + 2250 for row in deep["rows"]))
+        self.assertTrue(
+            all(midnight <= row["created_at"] <= midnight + 250 for row in deep["rows"])
+        )
         self.assertEqual([r["record_key"] for r in back["rows"]],
                          [r["record_key"] for r in first["rows"]])
-        self.assertNotIn("before", [row["request_id"] for row in back["rows"]])
-        self.assertLess(deep_work, 10000, "deep cursor scanned earlier history")
-        self.assertLess(back_work, 10000, "reverse cursor scanned later history")
+        self.assertNotIn("after", [row["request_id"] for row in back["rows"]])
+        self.assertLess(deep_work, 10000, "deep cursor scanned newer history")
+        self.assertLess(back_work, 10000, "reverse cursor scanned older history")
 
     def test_decimal_aggregate_fixed_and_exponent_inputs_remain_exact(self) -> None:
         values = ["-0.00000000000000000001", "+12.3400", "1e100", "1e-100", "-9.5", None]
@@ -165,9 +187,14 @@ class LocalAnalysisTests(unittest.TestCase):
             self.store.analysis_details(analysis, kind="rollup")
 
     def test_aggregate_tabs_are_paged_local_results(self) -> None:
-        self.store.sync_data(source_data([detail("a"), detail("b", model="model-b")]), metadata())
-        analysis = self.store.analyze("2026-10-26", "2026-10-26")
-        for kind in ("daily", "models"):
+        older = detail("a")
+        newer = detail("b", model="model-b", created_at=older["created_at"] + 86400)
+        self.store.sync_data(source_data([older, newer]), metadata())
+        analysis = self.store.analyze("2026-10-26", "2026-10-27")
+        for kind, expected in (
+            ("daily", ["model-b", "model-a"]),
+            ("models", ["model-a", "model-b"]),
+        ):
             first = self.store.analysis_details(analysis, kind=kind, size=1)
             second = self.store.analysis_details(
                 analysis, kind=kind, size=1, cursor=first["next_cursor"]
@@ -175,7 +202,15 @@ class LocalAnalysisTests(unittest.TestCase):
             self.assertEqual(len(first["rows"]), 1)
             self.assertEqual(len(second["rows"]), 1)
             self.assertIsNone(second["next_cursor"])
-            self.assertNotEqual(first["rows"][0]["model"], second["rows"][0]["model"])
+            self.assertEqual([first["rows"][0]["model"], second["rows"][0]["model"]], expected)
+            back = self.store.analysis_details(
+                analysis, kind=kind, size=1, cursor=second["previous_cursor"]
+            )
+            self.assertEqual(back["rows"], first["rows"])
+        self.assertEqual(
+            [r["date"] for r in self.store.iter_analysis_daily(analysis)],
+            ["2026-10-26", "2026-10-27"],
+        )
 
     def test_no_current_price_recalculation_and_invalid_dates(self) -> None:
         self.store.sync_data(source_data())

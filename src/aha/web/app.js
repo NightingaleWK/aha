@@ -17,6 +17,9 @@ const state = {
   associationRows: [], associationPage: 1, associationCursor: null, associationNextCursor: null,
   associationCursors: [null], associationSelected: new Map(), associationAllFiltered: false,
   associationPreview: null, projectEditor: null, projectGeneration: 0,
+  directoryView: null, directoryRequest: 0, directoryLoading: false, directoryRefreshRequired: false,
+  directoryVisibilityRevision: 0, directoryCommitMessage: "",
+  directorySelected: {hide: new Set(), restore: new Set()},
 };
 const labels = {draft: "草稿", submitted: "已提交", reimbursed: "已报销", voided: "已作废"};
 const origins = {directory_binding: "目录整体关联", manual: "手动分配", directory_rule: "目录匹配", session_binding: "会话默认归属", history_restore: "历史依据恢复", identity_confirmation: "身份核对归属", retained: "已保存归属", unassigned: "未归属"};
@@ -144,11 +147,19 @@ function syncActions() {
     AhaForms.sync(); timeRange.setDisabled(true); revisionTimeRange.setDisabled(true);
     return;
   }
-  $("load-default").disabled = !state.ledger || state.syncBusy || Boolean(state.sourceSave);
+  const start = $("load-default");
+  const stop = $("cancel-sync");
+  const focused = document.activeElement;
   const cancellable = state.syncBusy && state.sync?.status === "running" && Boolean(state.sync.id);
-  $("cancel-sync").hidden = !cancellable;
-  $("cancel-sync").disabled = !cancellable || state.syncCancelling;
-  $("cancel-sync").textContent = state.syncCancelling ? "正在取消…" : "取消同步";
+  start.hidden = cancellable;
+  start.disabled = !state.ledger || state.syncBusy || Boolean(state.sourceSave);
+  stop.hidden = !cancellable;
+  stop.disabled = !cancellable || state.syncCancelling;
+  stop.textContent = state.syncCancelling ? "正在停止…" : "停止同步";
+  if ((focused === start || focused === stop) && focused.disabled) {
+    const next = !start.disabled ? start : !stop.disabled ? stop : $("sync-details").querySelector("summary");
+    next?.focus({preventScroll: true});
+  }
   syncSourceSettings();
   $("analyze").disabled = state.busy || !state.ledger;
   $("view-details").disabled = state.busy || !state.analysis;
@@ -170,6 +181,7 @@ function syncActions() {
   document.querySelectorAll("[data-usage-select]").forEach((control) => { control.disabled = state.busy || control.getAttribute("data-unselectable") === "true"; });
   syncAssociationActions();
   syncProjectActions();
+  syncDirectoryActions();
   syncReconciliationActions();
   timeRange.setDisabled(state.busy || !state.now);
   revisionTimeRange.setDisabled(state.busy || !state.now || !state.revision || $("revision-basis").value !== "current");
@@ -180,6 +192,8 @@ function page(name) {
   if (name !== "projects") {
     state.associationSummaryRequest += 1;
     state.associationRecordsRequest += 1;
+    state.directoryRequest += 1;
+    state.directoryLoading = false;
   }
   const titles = {usage: "用量与费用", projects: "项目管理", batches: "报销记录"};
   document.querySelectorAll(".page").forEach((item) => { item.hidden = item.id !== `page-${name}`; });
@@ -189,6 +203,7 @@ function page(name) {
     else item.removeAttribute("aria-current");
   });
   $("breadcrumb").textContent = titles[name];
+  if (name === "projects") void refreshProjectDirectories();
 }
 function empty(target, title, description) {
   const wrap = node("div", "empty-state");
@@ -261,6 +276,9 @@ async function refreshLedger(isCurrent = () => true) {
   if (!active()) return;
   state.ledger = ledger;
   renderSource();
+  if (state.activePage === "projects") {
+    await refreshProjectDirectories(() => active() && state.activePage === "projects");
+  }
 }
 function syncStatus(attempt) {
   const status = attempt?.status || attempt?.state;
@@ -278,7 +296,9 @@ const sourceIssueLabels = {
   file_changed_or_unavailable: "日志正在变化或不可读",
   incomplete_tail: "日志末尾尚未写完",
   scan_limit: "达到本次读取上限",
+  scan_stalled: "读取进度停滞",
   inventory_limit: "达到文件列举上限",
+  inventory_timeout: "清点日志超时",
   line_limit: "单条日志过长",
   invalid_archive: "归档无法解压",
   archive_expansion_limit: "达到归档读取上限",
@@ -323,6 +343,126 @@ function updateSources(sources) {
     state.syncGeneration += 1;
   }
 }
+function syncProgressSize(read, total) {
+  for (const [unit, scale] of [["GiB", 1024 ** 3], ["MiB", 1024 ** 2], ["KiB", 1024], ["B", 1]]) {
+    if (total < scale && scale > 1) continue;
+    const format = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 1});
+    return `${format.format(read / scale)} / ${format.format(total / scale)} ${unit}`;
+  }
+}
+const syncProgressStages = {inventory: "清点中", reading: "读取中", committing: "入账中"};
+const incompleteSources = new Set(["partial", "unavailable", "failed"]);
+function sourceStatusText(source, status = source.status) {
+  if (status === "running" && syncProgressStages[source.progress?.phase]) return syncProgressStages[source.progress.phase];
+  return sourceStates[status] || "状态未知";
+}
+function syncProgressCopy(phase, source, progress, compact, failure) {
+  const name = sourceNames[source?.kind];
+  const batch = progress?.batch;
+  switch (phase) {
+    case "inventory":
+      return name ? ["正在清点日志", `正在确定 ${name} 本次需要读取的日志范围。`]
+        : ["正在准备同步", "已入账的用量仍可查询。"];
+    case "reading":
+      return [`正在读取 ${name} 日志`, batch > 1
+        ? `第 ${counts(batch - 1)} 批已入账，正在自动读取第 ${counts(batch)} 批。`
+        : "这一批入账后会自动读取剩余日志。"];
+    case "committing":
+      return ["正在核对并入账", progress.read_bytes === progress.total_bytes && progress.total_bytes > 0
+        ? `${name} 本次范围内的日志已读完，正在保存用量明细。`
+        : `正在保存 ${name} 本批用量及读取进度。`];
+    case "complete":
+      return compact ? ["同步完成，无新增用量", ""] : ["同步完成", "本次范围内的日志已全部处理。"];
+    case "paused":
+      return ["同步已停止", "继续同步时从已保存的位置接着读。"];
+    case "blocked": {
+      const issues = sourceIssueSummary(source?.result?.issues);
+      const reason = source?.message || (!issues && failure?.reason);
+      const detail = [reason, issues && `${issues}。`, failure?.context].filter(Boolean).join(" ");
+      if (detail) {
+        return [name ? `${name} 同步未完成` : "同步未完成", detail];
+      }
+      return ["本次同步需要核对", "可在“台账设置”中的“数据核对”查看待核对记录。"];
+    }
+  }
+}
+function renderSyncProgress(attempt, status, running, failure) {
+  const sources = (attempt?.sources || []).filter((source) => source.configured);
+  const withProgress = sources.filter((source) => source.progress);
+  const active = sources.find((source) => source.status === "running");
+  const phase = running ? (syncProgressStages[active?.progress?.phase] ? active.progress.phase : "inventory")
+    : {completed: "complete", cancelled: "paused", failed: "blocked", needs_review: "blocked"}[status];
+  const card = $("sync-progress-card");
+  const announcement = $("sync-progress-announcement");
+  card.hidden = state.stopped || !phase || (!running && !withProgress.length);
+  if (card.hidden) {
+    announcement.textContent = "";
+    return false;
+  }
+  const source = running ? active
+    : phase === "paused" ? withProgress.find((entry) => entry.progress.phase === "paused" && entry.progress.total_bytes != null)
+      || withProgress.find((entry) => entry.progress.phase === "paused")
+    : phase === "blocked" ? sources.find((entry) => incompleteSources.has(entry.status))
+    : withProgress.findLast((entry) => entry.progress.total_bytes > 0) || withProgress.at(-1);
+  const progress = source?.progress;
+  const compact = phase === "complete" && sources.every((entry) => entry.status === "no_change");
+  const [title, explanation] = syncProgressCopy(phase, source, progress, compact, failure);
+  card.dataset.phase = phase;
+  card.dataset.compact = String(compact);
+  $("sync-progress-title").textContent = title;
+  $("sync-progress-explanation").textContent = explanation;
+  $("sync-progress-explanation").hidden = !explanation;
+
+  const total = progress?.total_bytes;
+  const showSize = !compact && Number.isSafeInteger(total) && total > 0;
+  const meter = $("sync-progress-meter");
+  meter.hidden = !showSize && !(running && total == null);
+  $("sync-progress-number").hidden = !showSize;
+  const saved = phase === "paused" || phase === "blocked";
+  const batch = progress?.batch;
+  const batchNumber = Number.isSafeInteger(batch) && batch > 0 ? counts(batch) : "";
+  const batchLabel = batchNumber
+    ? phase === "complete" ? `${sourceNames[source.kind]} · 共 ${batchNumber} 批` : `第 ${batchNumber} 批` : "";
+  let amount = "";
+  if (showSize) {
+    const value = saved ? progress.committed_bytes : progress.read_bytes;
+    const read = Number.isSafeInteger(value) ? Math.max(0, Math.min(value, total)) : 0;
+    const percent = read === total ? 100 : Math.min(99, Math.round(100 * (read / total)));
+    const size = syncProgressSize(read, total);
+    amount = saved ? `已保存 ${size}` : size;
+    $("sync-progress-percent").textContent = String(percent);
+    meter.style.setProperty("--read-percent", `${percent}%`);
+    meter.setAttribute("aria-valuenow", String(percent));
+    meter.setAttribute("aria-valuetext", [saved ? amount : `已读取 ${size}`, batchLabel].filter(Boolean).join("，"));
+  } else {
+    meter.removeAttribute("aria-valuenow");
+    meter.removeAttribute("aria-valuetext");
+  }
+  $("sync-progress-size").textContent = amount;
+  $("sync-progress-batch").textContent = batchLabel;
+  $("sync-progress-measures").hidden = compact || !(amount || batchLabel);
+
+  const otherSources = running && active ? sources.filter((entry) => entry !== active) : sources;
+  const statuses = $("sync-progress-sources");
+  statuses.hidden = !otherSources.length;
+  statuses.replaceChildren(...otherSources.map((entry) => {
+    const label = sourceStatusText(entry, entry.status === "ready" ? "queued" : entry.status);
+    const item = node("span", "sync-progress-source", `${sourceNames[entry.kind]} ${label}`);
+    item.dataset.kind = incompleteSources.has(entry.status) ? "warning"
+      : ["completed", "no_change"].includes(entry.status) ? "success" : "";
+    return item;
+  }));
+  const newCount = sources.reduce((sum, entry) => sum + (entry.progress?.new_count ?? entry.result?.new_count ?? 0), 0);
+  const revisedCount = sources.reduce((sum, entry) => sum + (entry.result?.revised_count ?? 0), 0);
+  const rows = $("sync-progress-rows");
+  rows.hidden = phase === "inventory" && !newCount && !revisedCount;
+  rows.textContent = `${phase === "complete" ? "本次新增" : "已入账"} ${counts(newCount)} 条`
+    + (revisedCount ? ` · 更新 ${counts(revisedCount)} 条` : "");
+  $("sync-progress-footer").hidden = compact || (statuses.hidden && rows.hidden);
+  const message = [title, explanation].filter(Boolean).join("。");
+  if (announcement.textContent !== message) announcement.textContent = message;
+  return true;
+}
 function renderSourceEndpoints() {
   const target = $("source-endpoints");
   target.hidden = !state.sources.length;
@@ -332,7 +472,7 @@ function renderSourceEndpoints() {
     const status = (starting || state.syncBusy && source.status === "ready") ? "queued" : source.status;
     const card = node("article", "source-endpoint");
     const heading = node("div", "source-title");
-    heading.append(node("strong", "", name), node("span", "tag", sourceStates[status] || "状态未知"));
+    heading.append(node("strong", "", name), node("span", "tag", sourceStatusText(source, status)));
     card.append(heading);
     if (!source.configured) {
       card.append(node("p", "", "在“数据来源”中选择 Codex 数据目录。"));
@@ -342,6 +482,10 @@ function renderSourceEndpoints() {
     card.append(node("p", "", last ? `上次成功 ${dateTime(last, true)}` : "尚无成功同步"));
     if (source.since) card.append(node("p", "", `读取范围自 ${source.since} 起（北京时间）`));
     const result = source.result;
+    const progress = source.progress;
+    if (status === "running" && Number.isSafeInteger(progress?.total_bytes) && progress.total_bytes > 0) {
+      card.append(node("p", "", `第 ${counts(progress.batch)} 批 · ${syncProgressSize(progress.read_bytes, progress.total_bytes)}`));
+    }
     const hasCurrentRange = result?.coverage_from && result?.coverage_through;
     const range = hasCurrentRange ? result : source.last_success_range;
     if (range?.coverage_from && range?.coverage_through) {
@@ -350,7 +494,7 @@ function renderSourceEndpoints() {
       const label = hasCurrentRange ? "已核实记录时间" : "上次成功覆盖";
       card.append(node("p", "", `${label}（北京时间）${from} 至 ${through}`));
     }
-    if (!starting && ["completed", "no_change", "partial"].includes(status) && result) {
+    if (!starting && status !== "queued" && status !== "running" && result) {
       const parts = [];
       if (result.new_count != null) parts.push(`新增 ${counts(result.new_count)} 条`);
       if (result.revised_count) parts.push(`更新 ${counts(result.revised_count)} 条`);
@@ -381,9 +525,10 @@ function renderSource() {
   const partial = state.sources.some((source) => source.status === "partial") || (succeeded.length && unavailable);
   const failed = !running && (status === "failed" || !status && unavailable && !partial);
   const needsReview = !running && !failed && status === "needs_review";
+  const paused = status === "cancelled";
   const last = ledger?.last_successful_sync_at;
   const bindingRequired = !configured.length;
-  const mode = running ? "同步中" : status === "cancelled" ? "已取消" : failed ? "同步失败"
+  const mode = running ? "同步中" : paused ? (attempt?.sources?.some((source) => source.progress) ? "已停止" : "已取消") : failed ? "同步失败"
     : partial ? "部分完成" : needsReview ? "需要核对" : bindingRequired ? "待确认本机来源"
     : status === "completed" || succeeded.length === configured.length ? "已同步" : "本地资料";
   const modeLabel = $("source-mode");
@@ -393,15 +538,20 @@ function renderSource() {
   $("source-description").textContent = ledger
     ? `${counts(amount.detail_count)} 条明细${period} · ${last ? `上次成功同步 ${dateTime(last)}` : "尚无成功同步"}`
     : "正在读取本地资料。";
-  $("load-default").textContent = state.syncBusy ? "正在同步…" : bindingRequired ? "确认数据来源" : "立即同步";
-  $("sync-error").hidden = !failed && (running || !partial);
   const reason = attempt?.result?.error_message || attempt?.message || unavailable?.message || "同步未完成，请稍后重试。";
   const saved = last || amount.detail_count > 0;
-  $("sync-error").textContent = failed
-    ? `${reason} ${saved ? "当前显示已保存的本地数据。" : ""}${last ? "" : "尚未成功同步，当前统计不代表实际用量。"}`
+  const failureContext = `${saved ? "当前显示已保存的本地数据。" : ""}${last ? "" : "尚未成功同步，当前统计不代表实际用量。"}`;
+  const progressVisible = renderSyncProgress(attempt, status, running, failed ? {reason, context: failureContext} : null);
+  const retry = failed || unavailable || configured.some((source) => source.status === "partial" && sourceIssueSummary(source.result?.issues));
+  const start = $("load-default");
+  start.textContent = state.syncBusy ? "正在同步…" : bindingRequired ? "确认数据来源"
+    : paused ? "继续同步" : retry ? "重试同步" : "立即同步";
+  start.classList.toggle("primary", !running && !bindingRequired && Boolean(paused || retry));
+  $("sync-error").hidden = progressVisible || (!failed && (running || !partial));
+  $("sync-error").textContent = failed ? `${reason} ${failureContext}`
     : !running && partial ? "部分用量未同步。展开同步状态查看原因。" : "";
   renderSourceEndpoints();
-  renderDirectories(); syncActions();
+  syncActions();
 }
 async function refreshReconciliations(isCurrent = () => true) {
   const active = refreshRequest("reconciliationsRequest", isCurrent);
@@ -422,17 +572,31 @@ async function watchSync(job, generation = state.syncGeneration) {
   const isCurrent = () => generation === state.syncGeneration && !state.stopped;
   if (!isCurrent()) return;
   const published = new Set();
+  let dataRevision = state.ledger?.data_revision ?? -1;
   const accept = (latest) => {
     state.sync = latest;
     state.syncBusy = latest.status === "running";
     if (!state.syncBusy) state.syncCancelling = false;
     updateSources(latest.sources);
-    const before = published.size;
+    let changed = false;
     for (const source of latest.sources || []) {
-      if (["completed", "no_change", "partial"].includes(source.status)) published.add(source.kind);
+      const revision = source.result?.data_revision;
+      if (Number.isSafeInteger(revision)) {
+        published.add(source.kind);
+        if (revision > dataRevision) {
+          dataRevision = revision;
+          changed = true;
+        }
+      } else if (!published.has(source.kind) && ["completed", "no_change", "partial"].includes(source.status)) {
+        published.add(source.kind);
+        changed = true;
+      }
     }
-    if (!published.size && ["completed", "needs_review"].includes(syncStatus(latest))) published.add("job");
-    if (published.size > before) {
+    if (!published.size && ["completed", "needs_review"].includes(syncStatus(latest))) {
+      published.add("job");
+      changed = true;
+    }
+    if (changed) {
       invalidate("本地用量已更新，请更新预览");
       invalidateAssociations("用量已更新，请刷新项目费用与归属记录。");
       state.syncPreviewPending = true;
@@ -457,8 +621,12 @@ async function watchSync(job, generation = state.syncGeneration) {
   if (!isCurrent() || state.sync !== finished) return;
   renderSource();
   const status = syncStatus(state.sync);
+  if (state.activePage === "usage" && !$("sync-progress-card").hidden) return;
   if (status === "cancelled") {
-    notify(published.size ? "已取消同步，完成的来源已入账。" : "已取消同步，已有台账仍可查询。", "info");
+    const batched = state.sync.sources?.some((source) => source.progress);
+    const message = !published.size ? "已取消同步，已有台账仍可查询。"
+      : batched ? "同步已停止，已入账的批次已保留。" : "已取消同步，完成的来源已入账。";
+    notify(message, "info");
     return;
   }
   if (status === "failed") return;
@@ -625,23 +793,145 @@ function renderProjects() {
   list.className = "compact-table";
   target.replaceChildren(list);
 }
-function renderDirectories() {
-  const directories = state.ledger?.directories || [];
-  const coverage = state.ledger?.metadata_coverage;
-  $("directory-summary").textContent = coverage
-    ? `已识别 ${counts(coverage.matched_sessions)} / ${counts(coverage.total_sessions)} 个会话，共 ${counts(directories.length)} 个工作目录。`
-    : "加载用量后显示工作目录。";
-  const target = $("directory-list"); target.replaceChildren();
-  for (const directory of directories) {
+function syncDirectoryActions() {
+  const unavailable = state.directoryRefreshRequired || !state.directoryView;
+  const disabled = state.busy || unavailable || state.directoryLoading;
+  $("refresh-directories").disabled = state.busy || state.directoryLoading;
+  $("directory-list").hidden = state.directoryRefreshRequired;
+  $("hidden-directory-list").hidden = state.directoryRefreshRequired;
+  for (const action of ["hide", "restore"]) {
+    const selected = state.directorySelected[action].size;
+    $(`${action}-directories`).disabled = disabled || selected === 0;
+    $(`${action}-directory-count`).textContent = selected && !unavailable ? `已选 ${counts(selected)} 个目录` : "";
+  }
+  document.querySelectorAll("[data-directory-visibility]").forEach((control) => {
+    control.disabled = state.busy || unavailable;
+  });
+}
+function setDirectoryStatus(message) {
+  const status = $("directory-visibility-status");
+  status.textContent = message;
+  status.hidden = !message;
+}
+function renderDirectoryRows(target, entries, action, summary) {
+  const selected = state.directorySelected[action];
+  const focused = document.activeElement;
+  const focusedKey = target.contains(focused) ? focused.dataset.directoryKey : null;
+  const eligible = new Set();
+  let focusTarget;
+  const controls = entries.map((directory) => {
     const row = node("div", "directory-row");
-    row.append(node("code", "", directory.path), node("span", "", `${counts(directory.session_count)} 个会话${directory.detail_count === undefined ? "" : ` · ${counts(directory.detail_count)} 条明细`}`));
-    target.append(row);
+    const path = node("code", "", directory.path);
+    if (action === "restore" || !directory.project_id) {
+      eligible.add(directory.key);
+      const label = node("label");
+      const check = node("input");
+      check.type = "checkbox";
+      check.value = directory.path;
+      check.dataset.directoryKey = directory.key;
+      check.setAttribute("data-directory-visibility", action);
+      check.checked = selected.has(directory.key);
+      check.disabled = state.busy;
+      check.addEventListener("change", () => {
+        if (check.checked) selected.add(directory.key);
+        else selected.delete(directory.key);
+        syncDirectoryActions();
+      });
+      if (focusedKey === directory.key) focusTarget = check;
+      label.append(check, path);
+      row.append(label);
+    } else row.append(path);
+    const owner = state.directoryView.project_names?.[directory.project_id];
+    const details = [`${counts(directory.session_count)} 个会话`];
+    if (directory.project_id) details.push(action === "restore" ? "已关联项目，当前可见" : owner || "已关联项目");
+    row.append(node("span", "", details.join(" · ")));
+    return row;
+  });
+  for (const key of selected) if (!eligible.has(key)) selected.delete(key);
+  target.replaceChildren(...controls);
+  if (!controls.length) target.append(node("p", "field-help", action === "hide" ? "暂无可显示的工作目录。" : "暂无已隐藏目录。"));
+  if (focusedKey) (focusTarget && !focusTarget.disabled ? focusTarget : summary).focus({preventScroll: true});
+}
+function renderDirectories() {
+  const view = state.directoryView;
+  const coverage = state.ledger?.metadata_coverage;
+  const known = coverage ? `已识别 ${counts(coverage.matched_sessions)} / ${counts(coverage.total_sessions)} 个会话。` : "";
+  $("directory-summary").textContent = `${known}当前显示 ${counts(view.directories.length)} 个工作目录。${view.directories_truncated ? "清单最多显示 1,000 项。" : ""}`;
+  $("hidden-directory-toggle").textContent = `已隐藏目录 · ${counts(view.hidden_directories.length)}`;
+  renderDirectoryRows($("directory-list"), view.directories, "hide", $("directory-panel-toggle"));
+  renderDirectoryRows($("hidden-directory-list"), view.hidden_directories, "restore", $("hidden-directory-toggle"));
+}
+async function refreshProjectDirectories(isCurrent = () => state.activePage === "projects", message = "") {
+  if (!isCurrent() || state.stopped) return false;
+  const active = refreshRequest("directoryRequest", isCurrent);
+  const request = state.directoryRequest;
+  state.directoryLoading = true;
+  syncDirectoryActions();
+  try {
+    const view = await currentResult("/api/projects/directories", active);
+    if (!active()) return false;
+    if (view.visibility_revision < state.directoryVisibilityRevision) throw new Error("目录清单已过期。");
+    state.directoryView = view;
+    state.directoryVisibilityRevision = view.visibility_revision;
+    state.directoryRefreshRequired = false;
+    setDirectoryStatus(message || state.directoryCommitMessage);
+    state.directoryCommitMessage = "";
+    renderDirectories();
+    return true;
+  } catch {
+    if (active()) {
+      state.directoryRefreshRequired = true;
+      setDirectoryStatus(`${message || state.directoryCommitMessage}目录清单读取未完成，请刷新目录。`);
+    }
+    return false;
+  } finally {
+    if (!state.stopped && request === state.directoryRequest) {
+      state.directoryLoading = false;
+      syncDirectoryActions();
+      if (active() && state.projectEditor && $("project-dialog").open && !$("project-editor").hidden && !state.busy) {
+        renderProjectCandidates();
+      }
+    }
   }
-  const unresolved = state.ledger?.unresolved_sessions || [];
-  if (unresolved.length) {
-    const conflicts = unresolved.filter((session) => session.status === "conflict").length;
-    target.append(node("p", "field-help", `${counts(unresolved.length)} 个会话的目录待确认，其中 ${counts(conflicts)} 个存在冲突。可刷新目录识别，或在“高级：处理无目录与历史资料”中检查依据。`));
+}
+async function changeDirectoryVisibility(action) {
+  const view = state.directoryView;
+  if (!view || state.directoryRefreshRequired || state.directoryLoading) return;
+  const active = () => state.activePage === "projects" && !state.stopped;
+  const hiding = action === "hide";
+  const selected = state.directorySelected[action];
+  const entries = (hiding ? view.directories : view.hidden_directories)
+    .filter((directory) => selected.has(directory.key));
+  if (!entries.length) return;
+  state.directoryCommitMessage = "";
+  setDirectoryStatus("");
+  let result;
+  try {
+    result = await api("/api/projects/directories/visibility", {
+      action, paths: entries.map((directory) => directory.path), expected_revision: view.visibility_revision,
+    }, active);
+  } catch (error) {
+    if (!active()) return;
+    if (error.code && !["stale_directory_visibility", "directory_not_hideable"].includes(error.code)) {
+      setDirectoryStatus(error.code === "request_too_large" ? "本次选择过多，请减少勾选后分批操作。" : error.message);
+      return;
+    }
+    state.directoryRefreshRequired = true;
+    const refreshed = await refreshProjectDirectories(active, error.code ? error.message : "保存结果待核对。");
+    if (refreshed && !error.code) {
+      const hidden = new Set(state.directoryView.hidden_directories.map((directory) => directory.key));
+      setDirectoryStatus(entries.every((directory) => hidden.has(directory.key) === hiding)
+        ? "已核对目录显示状态。" : "保存结果无法确认，请核对清单后重试。");
+    }
+    return;
   }
+  if (!active()) return;
+  state.directoryVisibilityRevision = Math.max(state.directoryVisibilityRevision, result.visibility_revision);
+  state.directoryRefreshRequired = true;
+  state.directoryCommitMessage = result.changed_count
+    ? `已${hiding ? "隐藏" : "恢复"} ${counts(result.changed_count)} 个目录。` : "目录显示状态已更新。";
+  setDirectoryStatus(state.directoryCommitMessage);
+  await refreshProjectDirectories(active);
 }
 function projectDraft() {
   const selected = [...$("project-candidates").querySelectorAll("input:checked")].map((input) => input.value);
@@ -684,28 +974,63 @@ function openProject(project = null) {
   $("edit-project-id").value = project?.id || "";
   $("edit-project-name").value = project?.name || "";
   $("edit-project-description").value = project?.description || "";
-  const selected = new Set(project?.directories || []);
-  const candidates = new Map((state.ledger?.directories || []).map((candidate) => [candidate.path, candidate]));
-  for (const saved of state.config.projects) {
-    for (const path of saved.directories) if (!candidates.has(path)) candidates.set(path, {path});
-  }
-  const known = new Set();
-  const target = $("project-candidates"); target.replaceChildren();
-  for (const candidate of candidates.values()) {
-    known.add(candidate.path);
-    const label = node("label", "candidate-item");
-    const check = node("input"); check.type = "checkbox"; check.value = candidate.path;
-    check.checked = selected.has(candidate.path);
-    const owner = state.config.projects.find((saved) => saved.directories.includes(candidate.path));
-    const text = node("span");
-    text.append(node("code", "", candidate.path));
-    const detail = candidate.session_count === undefined ? "尚无本机识别记录" : `${counts(candidate.session_count)} 个会话${candidate.detail_count === undefined ? "" : ` · ${counts(candidate.detail_count)} 条明细`}`;
-    text.append(node("small", "", `${detail}${owner ? ` · 当前属于 ${owner.name}${owner.id === project?.id ? "" : "，选中后整体转入"}` : " · 尚未绑定项目"}`));
-    label.append(check, text); target.append(label);
-  }
-  $("edit-project-directories").value = [...selected].filter((directory) => !known.has(directory)).join("\n");
+  $("edit-project-directories").value = "";
+  renderProjectCandidates(new Set(project?.directories || []));
   showProjectEditor();
   $("project-dialog").showModal();
+}
+function renderProjectCandidates(initialSelection = null) {
+  const target = $("project-candidates");
+  const checks = [...target.querySelectorAll("input:checked")];
+  const selected = initialSelection || new Set(checks.map((input) => input.value));
+  const selectedByKey = new Map(checks.map((input) => [input.dataset.directoryKey, input]));
+  const view = state.directoryRefreshRequired ? null : state.directoryView;
+  const projectId = $("edit-project-id").value;
+  const configured = view ? view.configured_directories : state.config.projects.flatMap((project) => (
+    project.directories.map((path) => ({key: path, path, project_id: project.id}))
+  ));
+  const candidates = new Map((view?.directories || []).map((candidate) => [candidate.key, candidate]));
+  for (const saved of configured) {
+    const candidate = candidates.get(saved.key);
+    if (candidate?.configured && selected.has(candidate.path)) continue;
+    candidates.set(saved.key, {...candidate, ...saved, configured: true});
+  }
+  const known = new Set();
+  const focused = document.activeElement;
+  const focusedKey = !initialSelection && target.contains(focused) ? focused.dataset.directoryKey : null;
+  let focusTarget;
+  target.replaceChildren();
+  for (const candidate of candidates.values()) {
+    const selectedInput = initialSelection ? null : selectedByKey.get(candidate.key);
+    const value = selectedInput?.value ?? candidate.path;
+    known.add(value);
+    const label = node("label", "candidate-item");
+    const check = node("input"); check.type = "checkbox"; check.value = value;
+    check.dataset.directoryKey = candidate.key;
+    check.checked = selected.has(value);
+    if (candidate.key === focusedKey) focusTarget = check;
+    const owner = view?.project_names?.[candidate.project_id]
+      || state.config.projects.find((saved) => saved.id === candidate.project_id)?.name;
+    const text = node("span");
+    text.append(node("code", "", candidate.path));
+    const detail = candidate.session_count === undefined ? "尚无本机识别记录" : `${counts(candidate.session_count)} 个会话`;
+    const assignment = candidate.project_id
+      ? `当前属于 ${owner || "已关联项目"}${candidate.configured && candidate.project_id !== projectId ? "，选中后整体转入" : ""}`
+      : "尚未绑定项目";
+    text.append(node("small", "", `${detail} · ${assignment}`));
+    label.append(check, text); target.append(label);
+  }
+  const supplemental = $("edit-project-directories");
+  const manual = new Set(lines(supplemental.value));
+  const missing = [...selected].filter((path) => !known.has(path) && !manual.has(path));
+  if (missing.length) supplemental.value = [supplemental.value, ...missing].filter(Boolean).join("\n");
+  const status = $("project-directory-status");
+  status.textContent = state.directoryRefreshRequired && !state.directoryLoading
+    ? "目录清单读取未完成。可补充完整路径，或回到项目管理刷新目录。"
+    : !view ? "正在读取目录清单。也可补充完整路径。"
+      : view.directories_truncated ? "目录清单最多显示 1,000 项，可补充完整路径。" : "";
+  status.hidden = !status.textContent;
+  if (focusedKey) (focusTarget || supplemental).focus({preventScroll: true});
 }
 function renderProjectBindingImpact(result) {
   const summary = result.summary || {};
@@ -787,6 +1112,7 @@ async function applyProjectBinding() {
     if (!active()) return;
     editor.submitting = false; editor.uncertain = false; editor.applied = true; editor.result = result;
     $("edit-project-id").value = result.project.id;
+    state.directoryRefreshRequired = true;
     invalidate("项目目录已关联，请重新预览");
     invalidateAssociations("目录关联已保存，请刷新项目费用。");
     syncProjectActions();
@@ -2593,25 +2919,30 @@ for (const id of ["project-select", "availability-mode"]) $(id).addEventListener
   if (!state.ledger || state.busy) invalidate();
   else await run("正在更新预览…", analyze);
 });
-const ledgerSettings = $("ledger-settings");
-function closeLedgerSettings(restoreFocus = false) {
-  ledgerSettings.open = false;
-  if (!restoreFocus) return;
-  const trigger = ledgerSettings.querySelector("summary");
-  trigger?.focus({preventScroll: true});
-  return trigger;
+function bindPopoverDismissal(details) {
+  const close = (restoreFocus = false) => {
+    details.open = false;
+    if (!restoreFocus) return;
+    const trigger = details.querySelector("summary");
+    trigger?.focus({preventScroll: true});
+    return trigger;
+  };
+  details.addEventListener("focusout", (event) => {
+    if (details.open && !details.contains(event.relatedTarget)) close();
+  });
+  details.addEventListener("keydown", (event) => {
+    if (!details.open || event.key !== "Escape") return;
+    event.preventDefault();
+    close(true);
+  });
+  document.body.addEventListener("click", (event) => {
+    if (details.open && !details.contains(event.target)) close();
+  });
+  return close;
 }
-ledgerSettings.addEventListener("focusout", (event) => {
-  if (ledgerSettings.open && !ledgerSettings.contains(event.relatedTarget)) closeLedgerSettings();
-});
-ledgerSettings.addEventListener("keydown", (event) => {
-  if (!ledgerSettings.open || event.key !== "Escape") return;
-  event.preventDefault();
-  closeLedgerSettings(true);
-});
-document.body.addEventListener("click", (event) => {
-  if (ledgerSettings.open && !ledgerSettings.contains(event.target)) closeLedgerSettings();
-});
+const ledgerSettings = $("ledger-settings");
+const closeLedgerSettings = bindPopoverDismissal(ledgerSettings);
+bindPopoverDismissal($("sync-details"));
 $("source-options").addEventListener("click", () => { void openSourceSettings(closeLedgerSettings(true)); });
 $("backup-options").addEventListener("click", () => {
   closeLedgerSettings(true);
@@ -2758,6 +3089,21 @@ $("reconciliation-batch-form").addEventListener("submit", (event) => {
 });
 for (const id of ["analyze", "refresh-availability"]) $(id).addEventListener("click", () => run("正在更新预览…", analyze));
 $("new-project").addEventListener("click", () => openProject());
+$("refresh-directories").addEventListener("click", () => { void refreshProjectDirectories(); });
+for (const [action, label, fallback] of [
+  ["hide", "正在隐藏目录…", "directory-panel-toggle"],
+  ["restore", "正在恢复目录…", "hidden-directory-toggle"],
+]) {
+  const trigger = $(`${action}-directories`);
+  trigger.addEventListener("click", () => {
+    void run(label, () => changeDirectoryVisibility(action)).then(() => {
+      if (state.activePage === "projects" && !state.stopped && document.activeElement === document.body
+          && trigger.getClientRects().length) {
+        (trigger.disabled ? $(fallback) : trigger).focus({preventScroll: true});
+      }
+    });
+  });
+}
 $("project-form").addEventListener("submit", (event) => { event.preventDefault(); if (!$("project-editor").hidden) void run("正在检查目录关联影响…", saveProject); });
 for (const id of ["edit-project-name", "edit-project-description", "edit-project-directories", "project-candidates"]) $(id).addEventListener("input", () => expireProjectBinding());
 $("project-candidates").addEventListener("change", () => expireProjectBinding());

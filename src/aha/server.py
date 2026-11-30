@@ -105,6 +105,8 @@ def _source_outcome(result: dict[str, Any]) -> dict[str, Any]:
         key: result[key] for key in (*SOURCE_COUNT_FIELDS, "files", "issues", "coverage")
         if key in result
     }
+    if type(result.get("data_revision")) is int:
+        fields["data_revision"] = result["data_revision"]
     for field, source_field in (("coverage_from", "first_at"), ("coverage_through", "last_at")):
         stamp = result.get(source_field)
         if type(stamp) is int:
@@ -466,8 +468,9 @@ class Application:
                 }
                 if binding:
                     attempt = connection.execute(
-                        "SELECT state,completed_at,result_json,error_code,error_message "
-                        "FROM sync_runs WHERE source_id=? ORDER BY rowid DESC LIMIT 1",
+                        "SELECT state,completed_at,result_json,error_code,error_message,"
+                        "data_revision FROM sync_runs WHERE source_id=? "
+                        "ORDER BY rowid DESC LIMIT 1",
                         (binding.source_id,),
                     ).fetchone()
                     if attempt:
@@ -533,6 +536,79 @@ class Application:
         if any(job["status"] == "running" for job in self.jobs.values()):
             raise AppError("sync_in_progress", "已有同步正在进行，请等待本次完成。", 409)
 
+    def _sync_source(
+        self,
+        entry: dict[str, Any],
+        binding: source_bindings.CodexBinding,
+        trigger: str,
+        signal: threading.Event,
+    ) -> None:
+        progress: dict[str, Any] = {
+            "phase": "inventory", "batch": 1, "read_bytes": 0, "total_bytes": None,
+            "committed_bytes": 0, "new_count": 0,
+        }
+
+        def show_reading(read: int, total: int) -> None:
+            with self.lock:
+                progress.update(phase="reading", read_bytes=read, total_bytes=total)
+
+        def show_committing() -> None:
+            with self.lock:
+                progress.update(
+                    phase="committing", total_bytes=plan.total_bytes,
+                    read_bytes=max(progress["read_bytes"], plan.read_bytes),
+                )
+
+        plan = codex_sessions.ScanPlan(on_read=show_reading)
+        startup_id = f"{self.launch_id}-{entry['kind']}" if trigger == "startup" else None
+        totals = dict.fromkeys(SOURCE_COUNT_FIELDS, 0)
+        with self.lock:
+            entry.update(status="running", progress=progress)
+        try:
+            while True:
+                if signal.is_set() or self.cancel.is_set():
+                    raise AppError("sync_cancelled", "同步已取消。", 409)
+                result = self.store.sync_codex(
+                    binding.source, binding.source_id, trigger=trigger, startup_id=startup_id,
+                    cancel=signal, since=binding.since, plan=plan, on_commit=show_committing,
+                )
+                startup_id = None
+                for key in totals:
+                    totals[key] += result.get(key, 0)
+                outcome = _source_outcome({**result, **totals})
+                with self.lock:
+                    progress.update(
+                        committed_bytes=plan.read_bytes, total_bytes=plan.total_bytes,
+                        new_count=totals["new_count"],
+                    )
+                    if not plan.has_more:
+                        progress["read_bytes"] = plan.read_bytes
+                        progress["phase"] = (
+                            "complete" if outcome["status"] in SOURCE_SUCCESS else "blocked"
+                        )
+                        entry.update(outcome)
+                        return
+                    entry["result"] = outcome["result"]
+                    progress.update(phase="reading", batch=progress["batch"] + 1)
+        except AppError as error:
+            failure = _source_outcome({
+                "state": "failed", "error_code": error.code, "error_message": error.message,
+            })
+        except Exception:
+            failure = {
+                "status": "failed", "code": "sync_failed",
+                "message": "同步未完成，已保存的本地用量仍可查看。",
+            }
+        with self.lock:
+            committed = entry.get("result")
+            if committed is not None:
+                failure["result"] = committed
+            entry.update(failure)
+            progress.update(
+                phase="paused" if failure["status"] == "cancelled" else "blocked",
+                read_bytes=progress["committed_bytes"],
+            )
+
     def _sync_worker(
         self,
         job_id: str,
@@ -543,38 +619,8 @@ class Application:
         try:
             job = self.jobs[job_id]
             for entry in job["sources"]:
-                kind = entry["kind"]
-                binding = bindings.get(kind)
-                if binding is None:
-                    continue
-                with self.lock:
-                    entry["status"] = "running"
-                    entry.pop("message", None)
-                    entry.pop("result", None)
-                try:
-                    if signal.is_set() or self.cancel.is_set():
-                        raise AppError("sync_cancelled", "同步已取消。", 409)
-                    result = self.store.sync_codex(
-                        binding.source,
-                        binding.source_id,
-                        trigger=trigger,
-                        startup_id=f"{self.launch_id}-{kind}" if trigger == "startup" else None,
-                        cancel=signal,
-                        since=binding.since,
-                    )
-                    outcome = _source_outcome(result)
-                except AppError as error:
-                    outcome = _source_outcome({
-                        "state": "failed", "error_code": error.code, "error_message": error.message,
-                    })
-                    outcome["code"] = error.code
-                except Exception:
-                    outcome = {
-                        "status": "failed", "code": "sync_failed",
-                        "message": "同步未完成，已保存的本地用量仍可查看。",
-                    }
-                with self.lock:
-                    entry.update(outcome)
+                if binding := bindings.get(entry["kind"]):
+                    self._sync_source(entry, binding, trigger, signal)
             with self.lock:
                 configured = [entry for entry in job["sources"] if entry["configured"]]
                 states = {entry["status"] for entry in configured}
@@ -826,6 +872,8 @@ class Application:
             return {"case": self.store.reconciliation_detail(match[1])}
         if path == "/api/projects":
             return self.store.config()
+        if path == "/api/projects/directories":
+            return self.store.project_directories()
         if path == "/api/project-associations":
             return self.store.association_status()
         if path == "/api/project-associations/records":
@@ -869,6 +917,8 @@ class Application:
         raise AppError("not_found", "未找到此内容。", 404)
 
     def post(self, path: str, body: dict[str, Any]) -> Any:
+        if path == "/api/projects/directories/visibility":
+            return self.store.update_project_directory_visibility(body)
         if path == "/api/projects/preview":
             return self.store.preview_project_binding(body)
         if path == "/api/projects/apply":
