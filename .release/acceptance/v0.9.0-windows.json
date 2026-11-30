@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "source_sha": "5da1fa70fdb1970fa21315a18460902822a6cd41",
+  "candidate_source_sha": "5da1fa70fdb1970fa21315a18460902822a6cd41",
+  "artifact_sha256": "2fdbe6ff34c637a01ebfb8739f7eb49e8ebffff5783757db64e563be7a007c4f",
+  "runtime_sha256": "2d64ab084e0aa6c3d8ffab874ef7a08fd35b4fbf452dc1353e89d06dc7ea8642",
+  "completed_at": "2026-11-30T17:21:26+08:00",
+  "fingerprints": {
+    "full": "c22b4d70d8832bd7fb770a18ac954e99ac4c6d8f1880fed02f7e5424f0137977",
+    "tray": "716761657efd1d0ceeb6d4efc6cf8317a5f2212122ee11cd229e8d1797f0cc95",
+    "materials": "83662d8bb7dab6589a1cd0e1aa620d4792d0abe61e5b435ec252103ed5b0072e",
+    "recipe": "bc1b83967159c74e11c8372ca9a5c8d596efb345a05735ef944f0d7f613402df"
+  },
+  "checks": [
+    "directory",
+    "onefile",
+    "browser",
+    "tray",
+    "excel",
+    "print"
+  ],
+  "evidence": [
+    {
+      "scope": "directory",
+      "sha256": "45beb19fdff6e86d15716b27369f24f4cb0f56329d947a8ec314476400026129",
+      "description": "GitHub Actions 构建并独立验证该候选的 Windows 目录版，覆盖启动、同步、真实 HTTP、完整备份、冻结材料和退出。"
+    },
+    {
+      "scope": "onefile",
+      "sha256": "1f776e0ef6abcd964e52d688212bb095ed065126468a80c8012c04bd8e426e0b",
+      "description": "本机运行从 GitHub 下载的同一单文件候选，核对 Windows 版本资源、实际 HTTP、同步、备份还原、原包、重开和退出。"
+    },
+    {
+      "scope": "browser",
+      "sha256": "daa224cbdbdc2b38cbb2059c0d528ab85a971fba041aed2f948ec792b3efdd93",
+      "description": "Windows Chrome 实测单次点击续读两批 15,003 条合成用量、进度展示、日期最新在上、目录批量隐藏和部分恢复。"
+    },
+    {
+      "scope": "tray",
+      "sha256": "ceb5ecde27a2fc012fea4af09d1244ac0b430b6eb57870826047c6d0a2d00173",
+      "description": "维护者实点候选托盘的双击、右键打开与退出。已核对退出后运行描述符清除且本机端口关闭。"
+    },
+    {
+      "scope": "excel",
+      "sha256": "ed443d4cc2b5dd92962cde86f2357a1fa4faa78df18032ecf6a00e653b2b12da",
+      "description": "本机 Microsoft Excel 打开候选生成的逐笔和按日 CSV，逐格校验字段、行数和精确成本。"
+    },
+    {
+      "scope": "print",
+      "sha256": "8cfdd121186d1c89017f8b17b0d6d939aa911bc2ff8dc9f34b95ac098871d627",
+      "description": "Windows Chrome 将候选生成的费用说明打印为 A4 PDF，并核对页面尺寸及精确参考成本。"
+    }
+  ]
+}
