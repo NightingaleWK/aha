@@ -815,3 +815,33 @@ v0.5.1已正式公开，发布源码f044119；功能PR11与发布PR12均合入ma
 ### Status
 
 [OK] **Completed**
+
+
+## Session 31: 表格默认按日期降序
+<!-- trellis-session: v=2 fp=62100de360e19d21 -->
+
+**Date**: 2026-11-30
+**Task**: 表格默认按日期降序
+**Branch**: `codex/default-date-sort`
+
+### Summary
+
+修复用量明细、每日汇总、历史资料归属和报销列表的默认排序，Windows 桌面单文件已交付。用户确认任务归档，改动积累到下一版。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3bc39dae261bbefc762db287c5c43dbbc7422cb9` | fix: 日期表格默认最新在上 |
+
+### Testing
+
+- [OK] 417 项 Python 测试、92 项页面状态测试和 Windows 桌面成品浏览器验收通过。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 与一键同步自动续批和进度展示一起评估 v0.9.0。
