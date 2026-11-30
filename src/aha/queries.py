@@ -34,6 +34,7 @@ TOKENS = (
     "total_tokens",
 )
 TREND_MAX_POINTS = 31
+DIRECTORY_LIST_LIMIT = 1000
 
 
 def validate_analysis(
@@ -886,6 +887,16 @@ def iter_analysis_daily(store: Store, analysis: dict[str, Any],
             yield _aggregate_row(row, names, "daily")
 
 
+def directory_session_counts(
+    connection: sqlite3.Connection, *, limit: int = -1,
+) -> sqlite3.Cursor:
+    return connection.execute(
+        "SELECT cwd AS path,COUNT(*) AS session_count FROM sessions"
+        " WHERE status='matched' AND cwd IS NOT NULL GROUP BY cwd ORDER BY cwd LIMIT ?",
+        (limit,),
+    )
+
+
 def ledger_status(store: Store) -> dict[str, Any]:
     with store.read_connection() as connection:
         counts = connection.execute(
@@ -909,11 +920,7 @@ def ledger_status(store: Store) -> dict[str, Any]:
         ).fetchone()
         directories = [
             dict(row)
-            for row in connection.execute(
-                "SELECT cwd AS path,COUNT(*) AS session_count FROM sessions WHERE"
-                " status='matched' AND cwd IS NOT NULL GROUP BY cwd ORDER BY cwd "
-                "LIMIT 1000"
-            )
+            for row in directory_session_counts(connection, limit=DIRECTORY_LIST_LIMIT)
         ]
         metadata = connection.execute(
             "SELECT COUNT(*),COALESCE(SUM(status='matched'),0) FROM sessions"

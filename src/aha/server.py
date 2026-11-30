@@ -872,6 +872,8 @@ class Application:
             return {"case": self.store.reconciliation_detail(match[1])}
         if path == "/api/projects":
             return self.store.config()
+        if path == "/api/projects/directories":
+            return self.store.project_directories()
         if path == "/api/project-associations":
             return self.store.association_status()
         if path == "/api/project-associations/records":
@@ -915,6 +917,8 @@ class Application:
         raise AppError("not_found", "未找到此内容。", 404)
 
     def post(self, path: str, body: dict[str, Any]) -> Any:
+        if path == "/api/projects/directories/visibility":
+            return self.store.update_project_directory_visibility(body)
         if path == "/api/projects/preview":
             return self.store.preview_project_binding(body)
         if path == "/api/projects/apply":

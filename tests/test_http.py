@@ -214,6 +214,32 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(wrong_endpoint, 409)
         self.assertEqual(json.loads(payload)["code"], "association_preview_required")
 
+    def test_directory_visibility_is_authenticated_and_leaves_analysis_usable(self) -> None:
+        from test_storage_helpers import metadata
+
+        self.server.app.store.sync_data(source_data(), metadata(), trust="live")
+        preview = self.analyze()
+        directories = "/api/projects/directories"
+        change = directories + "/visibility"
+        request = {"action": "hide", "paths": ["/work/a"], "expected_revision": 0}
+        self.assertEqual(self.request("GET", directories, authenticated=False)[0], 401)
+        self.assertEqual(self.request("POST", change, request, {"X-AHA-CSRF": "wrong"})[0], 403)
+        for invalid in ({"expected_revision": True}, {"paths": ["/work/a", "relative"]}):
+            self.assertEqual(self.request("POST", change, {**request, **invalid})[0], 400)
+        self.assertEqual(len(self.json("GET", directories)["directories"]), 1)
+        self.assertEqual(self.json("POST", change, request)["changed_count"], 1)
+        view = self.json("GET", directories)
+        self.assertEqual(view["directories"], [])
+        self.assertEqual(view["hidden_directories"][0]["path"], "/work/a")
+        details = self.json("GET", f"/api/analysis/{preview['analysis_id']}/details")
+        self.assertEqual(len(details["rows"]), 1)
+        history = self.json("GET", "/api/project-associations/records?directory=%2Fwork%2Fa")
+        self.assertEqual(len(history["rows"]), 1)
+        self.assertEqual(self.json("POST", change, {
+            **request, "action": "restore", "expected_revision": 1,
+        })["changed_count"], 1)
+        self.assertEqual(self.json("GET", directories)["directories"][0]["path"], "/work/a")
+
     @staticmethod
     def claim(purpose: str = "项目开发") -> dict[str, Any]:
         return {"purpose": purpose, "amount": "", "currency": "CNY", "amount_note": ""}

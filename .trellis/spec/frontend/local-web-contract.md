@@ -20,6 +20,8 @@
 | `POST /api/sync/{job}/cancel` | 请求有限后台作业取消，轮询终态确认结果 |
 | `POST /api/session-metadata` | 使用已确认本机 Codex 根刷新旧台账的目录依据 |
 | `GET /api/projects` | 项目配置与分类 revision |
+| `GET /api/projects/directories` | 项目目录视图，含可见、已保存项目目录、已隐藏设置及显示修订 |
+| `POST /api/projects/directories/visibility` | 批量隐藏或恢复，见 [目录显示设置](../backend/project-association-contract.md#9-目录显示设置) |
 | `POST /api/projects/preview`、`/api/projects/apply` | 目录草稿→整体影响→一次确认，原子保存配置和历史，见[目录整体合同](../backend/project-association-contract.md#8-已确认目录的整体归属合同) |
 | `POST /api/projects`、`/api/projects/{id}` | 旧兼容路径，目录变更须先预览确认；仅允许不改目录的元信息更新 |
 | POST /api/assignments | project_id 和 keys 或 session_ids，目标是逐笔用量 |

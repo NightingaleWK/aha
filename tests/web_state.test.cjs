@@ -69,7 +69,7 @@ function page() {
       createElement() { return new Element(); },
       querySelector() { return null; },
       querySelectorAll(selector) {
-        if (["[data-association-select]", "[data-association-group]", "[data-usage-select]"].includes(selector)) {
+        if (["[data-association-select]", "[data-association-group]", "[data-usage-select]", "[data-directory-visibility]"].includes(selector)) {
           const matches = new Set(); const attribute = selector.slice(1, -1);
           function visit(element) {
             if (element.attributes.has(attribute)) matches.add(element);
@@ -1654,13 +1654,118 @@ test("directory candidates include saved old-machine paths and identify whole-fo
   const app = page();
   app.evaluate(`state.config.projects = [
     {id: "old", name: "旧项目", directories: ["/old/repo"]},
-    {id: "current", name: "当前项目", directories: ["/new/repo"]}
-  ]; state.ledger.directories = [{path: "/new/repo", session_count: 2, detail_count: 80}];
+    {id: "current", name: "当前项目", directories: ["C:/New/Repo"]}
+  ]; state.directoryView = {
+    directories: [{key: "c:/new/repo", path: "c:/new/repo", session_count: 2, project_id: "current"}],
+    configured_directories: [
+      {key: "/old/repo", path: "/old/repo", project_id: "old"},
+      {key: "c:/new/repo", path: "C:/New/Repo", project_id: "current"}
+    ]
+  };
   openProject(state.config.projects[1]);`);
   const draft = JSON.parse(app.evaluate('JSON.stringify(projectDraft())'));
-  assert.deepEqual(draft.directories, ["/new/repo"]);
+  assert.deepEqual(draft.directories, ["C:/New/Repo"]);
   assert.match(app.evaluate('$("project-candidates").children[1].children[1].children[1].textContent'), /旧项目.*整体转入/);
   assert.equal(app.evaluate('$("project-candidates").children.length'), 2);
+});
+
+const directoryView = (paths, hidden = [], visibility_revision = 0) => ({
+  visibility_revision,
+  directories: paths.map((path) => ({key: path, path, session_count: 1, project_id: null})),
+  hidden_directories: hidden.map((path) => ({key: path, path, session_count: 1, project_id: null})),
+  configured_directories: [],
+});
+
+test("directory-only commits refresh the shared picker and keep the current analysis", async () => {
+  const app = page();
+  app.evaluate(`state.activePage = "projects"; state.directoryView = ${JSON.stringify(directoryView(["/spare", "/active"]))};
+    renderDirectories();
+    const check = $("directory-list").children[0].children[0].children[0];
+    check.checked = true; check.emit("change");`);
+  assert.equal(app.evaluate('$("hide-directories").disabled'), false);
+  const update = app.evaluate('changeDirectoryVisibility("hide")');
+  assert.deepEqual(JSON.parse(app.pendingRequests()[0].options.body),
+    {action: "hide", paths: ["/spare"], expected_revision: 0});
+  app.replyTo("/api/projects/directories/visibility", true, {visibility_revision: 1, changed_count: 1});
+  await new Promise((resolve) => setImmediate(resolve));
+  app.replyTo("/api/projects/directories", true, directoryView(["/active"], ["/spare"], 1));
+  await update;
+  assert.match(app.evaluate('$("directory-visibility-status").textContent'), /已隐藏 1 个目录/);
+  assert.equal(app.evaluate('$("hidden-directory-toggle").textContent'), "已隐藏目录 · 1");
+  assert.equal(app.evaluate('state.analysis.analysis_id'), "old");
+  app.evaluate("openProject()");
+  assert.equal(app.evaluate('$("project-candidates").children.length'), 1);
+  assert.equal(app.evaluate('$("project-candidates").children[0].children[0].value'), "/active");
+});
+
+test("confirmed directory save retains feedback when a newer refresh disconnects", async () => {
+  const app = page();
+  app.evaluate(`state.activePage = "projects"; state.directoryView = ${JSON.stringify(directoryView(["/spare"]))};
+    state.directorySelected.hide.add("/spare");`);
+  const save = app.evaluate('changeDirectoryVisibility("hide")');
+  app.replyTo("/api/projects/directories/visibility", true, {visibility_revision: 1, changed_count: 1});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(app.evaluate('$("directory-visibility-status").textContent'), /已隐藏 1 个目录/);
+  const background = app.evaluate("refreshProjectDirectories()");
+  app.replyTo("/api/projects/directories", true, directoryView([], ["/spare"], 1));
+  await save;
+  app.disconnectTo("/api/projects/directories");
+  await background;
+  assert.match(app.evaluate('$("directory-visibility-status").textContent'), /已隐藏 1 个目录.*请刷新目录/);
+  assert.equal(app.evaluate("state.directoryRefreshRequired"), true);
+  assert.equal(app.evaluate('$("hide-directories").disabled'), true);
+  const retry = app.evaluate("refreshProjectDirectories()");
+  assert.deepEqual(app.pendingUrls(), ["/api/projects/directories"]);
+  app.replyTo("/api/projects/directories", true, directoryView([], ["/spare"], 1));
+  await retry;
+  assert.match(app.evaluate('$("directory-visibility-status").textContent'), /已隐藏 1 个目录/);
+  assert.equal(app.evaluate("state.directoryRefreshRequired"), false);
+});
+
+test("old directory success and disconnect cannot overwrite a newer directory view", async () => {
+  for (const outcome of ["success", "disconnect"]) {
+    const app = page();
+    app.evaluate('state.activePage = "projects";');
+    const older = app.evaluate("refreshProjectDirectories()");
+    const newer = app.evaluate("refreshProjectDirectories()");
+    app.replyLatest("/api/projects/directories", true, directoryView(["/new"], [], 2));
+    await newer;
+    if (outcome === "success") {
+      app.replyTo("/api/projects/directories", true, directoryView(["/older"], [], 1));
+    } else app.disconnectTo("/api/projects/directories");
+    await older;
+    assert.equal(app.evaluate("state.directoryView.directories[0].path"), "/new");
+    assert.equal(app.evaluate("state.directoryRefreshRequired"), false);
+    assert.equal(app.evaluate('$("directory-visibility-status").hidden'), true);
+  }
+});
+
+test("directory refresh settling after exit keeps its controls disabled", async () => {
+  const app = page();
+  app.evaluate('state.activePage = "projects";');
+  const refresh = app.evaluate("refreshProjectDirectories()");
+  assert.equal(app.evaluate('$("refresh-directories").disabled'), true);
+  app.evaluate("state.stopped = true;");
+  app.replyTo("/api/projects/directories", true, directoryView(["/late"]));
+  await refresh;
+  assert.equal(app.evaluate('$("refresh-directories").disabled'), true);
+  assert.equal(app.evaluate("state.directoryView"), null);
+});
+
+test("a lost directory write response reads current state before allowing another write", async () => {
+  const app = page();
+  app.evaluate(`state.activePage = "projects"; state.directoryView = ${JSON.stringify(directoryView(["/spare"]))};
+    state.directorySelected.hide.add("/spare");`);
+  const update = app.evaluate('changeDirectoryVisibility("hide")');
+  app.disconnectTo("/api/projects/directories/visibility");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(app.pendingUrls(), ["/api/projects/directories"]);
+  assert.equal(app.evaluate('$("hide-directories").disabled'), true);
+  app.replyTo("/api/projects/directories", true, directoryView([], ["/spare"], 1));
+  await update;
+  assert.match(app.evaluate('$("directory-visibility-status").textContent'), /已核对目录显示状态/);
+  assert.equal(app.evaluate("state.directoryView.visibility_revision"), 1);
+  assert.equal(app.evaluate("state.directorySelected.hide.size"), 0);
 });
 
 test("usage records are read-only by default and advanced selection excludes known directories", () => {

@@ -347,6 +347,16 @@ class Store:
 
         return configuration(self)
 
+    def project_directories(self) -> dict[str, Any]:
+        from .project_directories import directory_view
+
+        return directory_view(self)
+
+    def update_project_directory_visibility(self, request: dict[str, Any]) -> dict[str, int]:
+        from .project_directories import update_visibility
+
+        return update_visibility(self, request)
+
     def save_project(
         self, project_id: str | None, name: str, description: str, directories: list[str]
     ) -> dict[str, Any]:

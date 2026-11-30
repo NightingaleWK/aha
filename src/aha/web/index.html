@@ -167,7 +167,19 @@
           <div id="association-records" class="table-wrap"><div class="empty-state"><h3>读取记录后即可批量分配</h3><p>已确认的项目关系保存在 aha 中，旧电脑日志缺失不会撤销归属。</p></div></div>
           <div id="association-pagination" class="pagination" hidden><span id="association-page-label"></span><div><button id="association-prev-page" class="button small">上一页</button><button id="association-next-page" class="button small">下一页</button></div></div>
         </section></details>
-        <details class="panel metadata-panel"><summary class="metadata-toggle">工作目录与自动识别</summary><div class="panel-heading"><div><h2>已保存的工作目录依据</h2><p>目录确认关联后，已有与后续识别的用量都会归入对应项目。</p></div></div><div id="directory-summary" class="directory-summary">加载用量后显示工作目录。</div><div id="directory-list" class="directory-list"></div></details>
+        <details id="directory-panel" class="panel metadata-panel">
+          <summary id="directory-panel-toggle" class="metadata-toggle">工作目录与自动识别</summary>
+          <div class="panel-heading"><div><h2>已保存的工作目录依据</h2><p>可勾选暂时用不到的未绑定目录。已保存的用量仍可查询。</p></div><button type="button" id="refresh-directories" class="button small">刷新目录</button></div>
+          <p id="directory-summary" class="directory-summary">正在读取工作目录…</p>
+          <p id="directory-visibility-status" class="directory-summary" role="status" hidden></p>
+          <div class="directory-actions"><button type="button" id="hide-directories" class="button small" disabled>隐藏所选</button><span id="hide-directory-count" class="field-help" role="status"></span></div>
+          <div id="directory-list" class="directory-list"></div>
+          <details id="hidden-directories" class="hidden-directories">
+            <summary id="hidden-directory-toggle" class="metadata-toggle">已隐藏目录</summary>
+            <div class="directory-actions"><button type="button" id="restore-directories" class="button small" disabled>恢复所选</button><span id="restore-directory-count" class="field-help" role="status"></span></div>
+            <div id="hidden-directory-list" class="directory-list"></div>
+          </details>
+        </details>
       </section>
       <section id="page-batches" class="page" hidden>
         <header class="page-heading"><h1 tabindex="-1">报销记录</h1><button id="refresh-batches" class="button">刷新记录</button></header>
@@ -244,6 +256,7 @@
         <input type="hidden" id="edit-project-id">
         <div class="two-column"><label class="field">项目名称<input id="edit-project-name" maxlength="160" required></label><label class="field">说明（选填）<input id="edit-project-description" maxlength="4000"></label></div>
         <h3>选择工作目录</h3><p class="field-help project-directory-help">可选择多个目录。确认关联后，目录内的已有记录和新增用量都归入此项目。</p>
+        <p id="project-directory-status" class="field-help project-directory-help" role="status" hidden></p>
         <div id="project-candidates" class="candidate-list"></div>
         <label class="field">补充目录（每行一个）<textarea id="edit-project-directories" rows="4" placeholder="Windows 或 Linux 路径"></textarea><span class="field-help">旧目录也可保留。保存前可查看要迁入的记录和费用。</span></label>
         <p id="project-edit-status" class="field-help" role="status"></p>
