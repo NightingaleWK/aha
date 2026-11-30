@@ -248,12 +248,44 @@ class AssociationTests(unittest.TestCase):
         with self.assertRaises(AppError):
             self.store.preview_associations({"action": "recover"})
 
-    def test_record_cursor_is_revision_bound_and_filter_bound(self) -> None:
+    def test_association_pages_start_with_newest_filtered_records(self) -> None:
+        start = detail()["created_at"]
+        matching = [
+            detail(f"r{index}", created_at=start + offset)
+            for index, offset in enumerate((0, 1, 86400, 86400, 86400))
+        ]
+        outside = detail("outside", created_at=start + 2 * 86400)
+        self.store.sync_data(source_data([*matching, outside]), metadata(), trust="live")
+        filters = {"start_date": "2026-10-26", "end_date": "2026-10-27"}
+        cursor = None
+        expected = sorted(
+            matching, key=lambda row: (row["created_at"], record_key(row)), reverse=True
+        )
+        returned = []
+        for expected_count in (2, 2, 1):
+            page = self.store.association_records(filters, cursor=cursor, size=2)
+            self.assertEqual(len(page["rows"]), expected_count)
+            returned.extend(page["rows"])
+            cursor = page["next_cursor"]
+        self.assertEqual([row["record_key"] for row in returned], list(map(record_key, expected)))
+        self.assertEqual([row["date"] for row in returned], ["2026-10-27"] * 3 + ["2026-10-26"] * 2)
+        self.assertIsNone(cursor)
+
+    def test_record_cursor_is_revision_filter_and_order_bound(self) -> None:
         self.store.sync_data(
             source_data([detail(f"r{i}") for i in range(3)]), metadata(), trust="live"
         )
         cursor = self.store.association_records({}, size=1)["next_cursor"]
         self.assertIsNotNone(cursor)
+        signature = content_hash([{"project_id": "unassigned", "reason": "all"},
+                                  self.store.revisions()])
+        row = detail("r0")
+        legacy = base64.urlsafe_b64encode(
+            json.dumps([signature, row["created_at"], record_key(row)]).encode()
+        ).decode()
+        with self.assertRaises(AppError) as changed_order:
+            self.store.association_records({}, cursor=legacy, size=1)
+        self.assertEqual(changed_order.exception.code, "invalid_cursor")
         with self.assertRaises(AppError) as changed_filter:
             self.store.association_records({"reason": "missing"}, cursor=cursor, size=1)
         self.assertEqual(changed_filter.exception.code, "invalid_cursor")

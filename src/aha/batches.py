@@ -1007,7 +1007,7 @@ def list_batches(store: Store) -> list[dict[str, Any]]:
             _revision_result(connection, row)
             for row in connection.execute(
                 "SELECT r.* FROM batches b JOIN revisions r ON r.batch_id=b.id "
-                "AND r.version=b.active_version ORDER BY b.number DESC"
+                "AND r.version=b.active_version ORDER BY r.created_at DESC,b.number DESC"
             )
         ]
 

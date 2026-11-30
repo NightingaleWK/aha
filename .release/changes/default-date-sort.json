@@ -1,0 +1,8 @@
+{
+  "id": "default-date-sort",
+  "kind": "fix",
+  "title": "日期表格默认最新在上",
+  "description": "用量明细、每日汇总、归属记录和报销记录按日期或时间从新到旧展示。翻到下一页可继续查看更早的记录。",
+  "highlight": false,
+  "upgrade_notes": []
+}

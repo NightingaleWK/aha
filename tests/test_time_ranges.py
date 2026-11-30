@@ -310,7 +310,11 @@ class PreciseLedgerTests(unittest.TestCase):
             result, kind="daily", day=day, cursor=first["next_cursor"]
         )
         self.assertEqual([len(first["rows"]), len(second["rows"])], [50, 10])
-        self.assertEqual({row["date"] for row in first["rows"] + second["rows"]}, {day})
+        groups = first["rows"] + second["rows"]
+        self.assertEqual({row["date"] for row in groups}, {day})
+        self.assertEqual(
+            [row["model"] for row in groups], [f"model-{n:02d}" for n in range(59, -1, -1)]
+        )
         self.assertIsNone(second["next_cursor"])
         back = self.store.analysis_details(
             result, kind="daily", day=day, cursor=second["previous_cursor"]
@@ -529,7 +533,7 @@ class PreciseLedgerTests(unittest.TestCase):
         second = self.store.analysis_details(analysis, cursor=first["next_cursor"])
         boundary = self.store._db.execute(
             "SELECT event_time,record_key FROM usage_records WHERE event_time=? "
-            "ORDER BY record_key LIMIT 1", (base + 1500,),
+            "ORDER BY record_key DESC LIMIT 1", (base + 150,),
         ).fetchone()
         cursor = _cursor_encode(analysis, "detail", list(boundary), "next")
         reader = self.store.read_connection
@@ -553,8 +557,7 @@ class PreciseLedgerTests(unittest.TestCase):
             back = self.store.analysis_details(analysis, cursor=second["previous_cursor"])
             reverse_work = instructions
         self.assertEqual(len(deep["rows"]), 50)
-        self.assertTrue(all(base + 1500 <= row["created_at"] < base + 31 * 60
-                            for row in deep["rows"]))
+        self.assertTrue(all(base <= row["created_at"] <= base + 150 for row in deep["rows"]))
         self.assertEqual(back["rows"], first["rows"])
         self.assertLess(forward_work, 10000)
         self.assertLess(reverse_work, 10000)
