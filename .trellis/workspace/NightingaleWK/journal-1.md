@@ -719,6 +719,31 @@ v0.5.1已正式公开，发布源码f044119；功能PR11与发布PR12均合入ma
 - 用户确认先补齐 0.6.0 发版条件，已授权推送功能草稿 PR 并运行云端 CI。
 
 
+## Session 24: 核验 CC Switch 4.0.40 用量同步兼容性
+<!-- trellis-session: v=2 fp=8f10d6d3ca2816e4 -->
+
+**Date**: 2026-11-24
+**Task**: 核验 CC Switch 4.0.40 用量同步兼容性
+**Branch**: `codex/ccs-4-0-40-compatibility`
+
+### Summary
+
+本机 CC Switch 4.0.40 仍使用结构 27。aha v0.6.0 已实测兼容 WAL，补齐并验收 Windows 桌面正式版。用户确认按 PRD 复核归档，本次无需单独发版。
+
+### Git Commits
+
+(No commits - planning session)
+
+### Testing
+
+- [OK] 正式 EXE 启动与手动同步真实 CCS 库通过，桌面 EXE 在隔离台账启动同步并正常退出。
+- [OK] 独立复核通过，桌面 SHA256 与发布资产一致，129.24 MiB 任务临时资料已清理。
+
+### Status
+
+[OK] **Completed**
+
+
 ## Session 25: 双端原生 Codex 采集、历史迁移与本机交付
 <!-- trellis-session: v=2 fp=d106fe84b9f6c046 -->
 

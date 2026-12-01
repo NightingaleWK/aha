@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~901 | Active |
+| `journal-1.md` | ~926 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -36,6 +36,7 @@
 | 29 | 2026-11-26 | v0.8.0 发布验收与任务归档 | `ebb59d8`, `896536d`, `fe83f96` | `main` |
 | 26 | 2026-11-24 | 完成数据核对跨页批量确认与原生候选采用 | `6ee52e92b98f889346d4a6454072fb248293c656` | `codex/codex-dual-source-usage` |
 | 25 | 2026-11-24 | 双端原生 Codex 采集、历史迁移与本机交付 | `1c867679a78736004cea43265a00f0af57f990bd` | `codex/codex-dual-source-usage` |
+| 24 | 2026-11-24 | 核验 CC Switch 4.0.40 用量同步兼容性 | - | `codex/ccs-4-0-40-compatibility` |
 | 23 | 2026-11-18 | 适配 CC Switch 结构 27 | `ecbe1dd`, `334893e` | `codex/ccs-schema-27` |
 | 22 | 2026-11-13 | 项目按目录整体关联与桌面交付 | `803bffc6cf6a21a5b4b6decc6038f76ef144d703` | `codex/project-link-onboarding` |
 | 21 | 2026-11-13 | v0.5.1正式发布与归档收尾 | `e26aee3`, `d7ade73fd78a739b120d6f241285a17b8c27124a` | `main` |
