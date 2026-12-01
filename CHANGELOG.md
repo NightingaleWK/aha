@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.0](https://github.com/NightingaleWK/aha/compare/v0.9.0...v0.10.0) (2026-12-01)
+
+
+### 新增功能
+
+* 新增 Codex 周额度周期统计 ([b747c22](https://github.com/NightingaleWK/aha/commit/b747c22328a5a30de2a7f7a0becce52c320f0ceb))
+* 新增 Codex 周额度周期统计 ([329a847](https://github.com/NightingaleWK/aha/commit/329a8474ed9b8d8760cc1b3531e1422695802957))
+
 ## [0.9.0](https://github.com/NightingaleWK/aha/compare/v0.8.0...v0.9.0) (2026-11-30)
 
 
