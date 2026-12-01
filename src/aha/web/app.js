@@ -50,12 +50,12 @@ function initializeConfirmationReason(field) {
 function hasUsage(summary) {
   try { return BigInt(summary?.record_count ?? 0) > 0n; } catch { return false; }
 }
-function dateTime(value, showSeconds = false) {
+function dateTime(value, showSeconds = false, compact = false) {
   if (!value) return "时间未提供";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+    timeZone: "Asia/Shanghai", ...(compact ? {} : {year: "numeric"}), month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", ...(showSeconds ? {second: "2-digit"} : {}),
   }).format(date);
 }
@@ -183,6 +183,7 @@ function syncActions() {
   syncProjectActions();
   syncDirectoryActions();
   syncReconciliationActions();
+  quotaCycles.updateControls();
   timeRange.setDisabled(state.busy || !state.now);
   revisionTimeRange.setDisabled(state.busy || !state.now || !state.revision || $("revision-basis").value !== "current");
   AhaForms.sync();
@@ -195,7 +196,7 @@ function page(name) {
     state.directoryRequest += 1;
     state.directoryLoading = false;
   }
-  const titles = {usage: "用量与费用", projects: "项目管理", batches: "报销记录"};
+  const titles = {usage: "用量与费用", quota: "周期统计", projects: "项目管理", batches: "报销记录"};
   document.querySelectorAll(".page").forEach((item) => { item.hidden = item.id !== `page-${name}`; });
   document.querySelectorAll("[data-page]").forEach((item) => {
     item.classList.toggle("active", item.dataset.page === name);
@@ -203,6 +204,7 @@ function page(name) {
     else item.removeAttribute("aria-current");
   });
   $("breadcrumb").textContent = titles[name];
+  quotaCycles.activate(name === "quota");
   if (name === "projects") void refreshProjectDirectories();
 }
 function empty(target, title, description) {
@@ -551,6 +553,7 @@ function renderSource() {
   $("sync-error").textContent = failed ? `${reason} ${failureContext}`
     : !running && partial ? "部分用量未同步。展开同步状态查看原因。" : "";
   renderSourceEndpoints();
+  quotaCycles.syncChanged();
   syncActions();
 }
 async function refreshReconciliations(isCurrent = () => true) {
@@ -1590,7 +1593,7 @@ async function analyze() {
   void loadTrend(result);
   await renderPreview(); syncActions();
 }
-function table(columns, rows, selectable = false) {
+function table(columns, rows, selectable = false, highlightSelection = true) {
   const canSelect = (row) => !row.cwd && row.assignment_origin !== "directory_binding";
   const selectableRows = selectable ? rows.filter(canSelect) : [];
   const item = node("table"); const head = node("thead"); const tr = node("tr");
@@ -1613,7 +1616,7 @@ function table(columns, rows, selectable = false) {
   }
   head.append(tr); item.append(head); const body = node("tbody");
   for (const row of rows) {
-    const line = node("tr", state.selected.has(row.record_key) ? "selected-row" : "");
+    const line = node("tr", highlightSelection && state.selected.has(row.record_key) ? "selected-row" : "");
     if (selectable) {
       const cell = node("td", "table-check"); const check = node("input");
       check.type = "checkbox"; check.checked = state.selected.has(row.record_key);
@@ -2263,6 +2266,7 @@ async function saveSourceSettings(kind) {
     const saved = currentSource(kind);
     if (saved?.root !== before?.root || saved?.distribution !== before?.distribution || saved?.since !== before?.since) state.sync = null;
     renderSource();
+    quotaCycles.sourcesChanged();
     if (!isCurrent()) return;
     $(`${kind}-source-root`).value = saved?.root || body.root;
     $(`${kind}-source-since`).value = saved?.since || "";
@@ -2907,6 +2911,15 @@ async function commitReconciliation(view, path, payload, attempt) {
   if (document.activeElement === document.body) $("reconciliation-search").focus({preventScroll: true});
   await loadReconciliationPage(view);
 }
+const quotaCycles = AhaQuotaCycles.create({
+  api, node, table, counts, dateTime, openSourceSettings, syncProgressSize,
+  startSync: loadSource, cancelSync,
+  appStatus: () => ({
+    job: state.sync, syncBusy: state.syncBusy, cancelling: state.syncCancelling,
+    stopped: state.stopped, busy: state.busy, revision: state.ledger?.data_revision,
+    startAllowed: Boolean(state.ledger) && !state.sourceSave && !state.syncBusy,
+  }),
+});
 document.querySelectorAll("[data-page]").forEach((button) => button.addEventListener("click", () => {
   page(button.dataset.page);
   if (button.dataset.page === "projects") void run("正在读取项目费用与归属…", refreshAssociations);

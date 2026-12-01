@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
+from . import time_ranges
 from .codex_sessions import CodexSource
 from .domain import AppError, content_hash, parse_date
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from .storage import Store
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -149,12 +152,16 @@ def _codex_binding(context: str, key: str, value: str) -> CodexBinding | None:
         ) from exc
 
 
-def configured_codex_sources(store: Store) -> dict[str, CodexBinding]:
-    with store.read_connection() as connection:
-        rows = connection.execute(
-            "SELECT key,value FROM settings WHERE key IN (?,?) ORDER BY key",
-            (f"{CODEX_BINDINGS_KEY}windows", f"{CODEX_BINDINGS_KEY}wsl"),
-        ).fetchall()
+def configured_codex_sources(
+    store: Store, connection: sqlite3.Connection | None = None
+) -> dict[str, CodexBinding]:
+    if connection is None:
+        with store.read_connection() as reader:
+            return configured_codex_sources(store, reader)
+    rows = connection.execute(
+        "SELECT key,value FROM settings WHERE key IN (?,?) ORDER BY key",
+        (f"{CODEX_BINDINGS_KEY}windows", f"{CODEX_BINDINGS_KEY}wsl"),
+    ).fetchall()
     if not rows:
         return {}
     context = _codex_context(store)
@@ -163,6 +170,17 @@ def configured_codex_sources(store: Store) -> dict[str, CodexBinding]:
         if binding := _codex_binding(context, key, value):
             bindings[binding.source.kind] = binding
     return bindings
+
+
+def deactivate_quota_source(
+    connection: sqlite3.Connection, source_id: str, until_at: int
+) -> bool:
+    """Stop future quota reads and retain the confirmed part of this source's history."""
+    return bool(connection.execute(
+        """UPDATE codex_quota_sources SET enabled=0,until_at=MAX(since_at,?)
+           WHERE source_id=? AND enabled=1""",
+        (until_at, source_id),
+    ).rowcount)
 
 
 def history_default_since(store: Store) -> str | None:
@@ -210,3 +228,12 @@ def bind_codex_source(
             "DO UPDATE SET value=excluded.value",
             (key, encoded),
         )
+        if current is not None and deactivate_quota_source(
+            connection, current.source_id, time_ranges.epoch(time_ranges.current_time()),
+        ):
+            from .quota_cycles import publish_cycles
+
+            publish_cycles(connection)
+            connection.execute(
+                "UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='quota_revision'"
+            )

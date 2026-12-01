@@ -2,7 +2,7 @@
 
 ## 1. 范围与触发
 
-修改来源身份、核对、目录依据、备份和恢复时阅读。schema 6 支持正式 schema 3 至 5 完整备份的严格校验和新目录升级。
+修改来源身份、核对、目录依据、备份和恢复时阅读。schema 7 支持正式 schema 3 至 6 完整备份的严格校验和新目录升级。
 
 ## 2. 签名与所有者
 
@@ -41,7 +41,7 @@ HTTP使用既有Cookie/Host/Origin/CSRF边界：
 - ZIP容器，`manifest.json`的format=`aha-full-backup`、format_version=1；记录application_version、store_schema_version、created_at、files的path/size/sha256及排除项。
 - SQLite backup API从一致读事务复制已提交WAL，释放源后打包；全部revisions引用的ZIP（含历史/作废版）按原hash保留，objects逐文件保全。项目/归属/报销/占用/核对在DB中完整保留。
 - 不直接拷贝活动主库，不备份runtime凭证/锁/temporary/嵌套backups/旧restore marker/机器身份。未知资料文件明确阻断，不静默丢弃。生成与恢复默认最多4GiB归档、16GiB展开、100000成员；manifest/中央目录也有独立上限，传输不走128MiB SQL base64协议。
-- 恢复按 manifest 标记的 schema 3 至 6 校验生产 DDL、quick_check、外键、原包引用和 SHA。清单与数据库版本一致。文件路径、成员和限额使用既有安全验证。
+- 恢复按 manifest 标记的 schema 3 至 7 校验生产 DDL、quick_check、外键、原包引用和 SHA。清单与数据库版本一致。文件路径、成员和限额使用既有安全验证。
 - 目标必须尚不存在，且不嵌套源/当前资料目录；独占staging验证后按平台noreplace原子落位，失败清理只限本次staging。当前库始终不在线替换。
 - restore-info.json 保存 format_version、restore_id、restored_at 和 archive_sha256。旧库在独立 staging 迁移，恢复清理旧物理游标和未完成的暂存记录。冻结包从原文件读取。
 - 完整备份为私有资料，与费用分享包不同。恢复目录与默认目录独立；再次双击默认EXE仍打开默认目录，结果需提供再次打开恢复目录的方式。

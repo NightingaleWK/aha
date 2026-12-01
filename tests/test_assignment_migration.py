@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from test_migrations import downgrade_to_schema_six
 from test_storage_helpers import claim, detail, metadata, source_data
 
 from aha import backup, batches, ledger, migrations
@@ -187,6 +188,7 @@ class AssignmentMigrationTests(unittest.TestCase):
             finally:
                 store.close()
             with closing(sqlite3.connect(root / "aha.sqlite3")) as connection:
+                downgrade_to_schema_six(connection)
                 connection.executescript("""
                     DROP TABLE codex_event_evidence;
                     DROP TABLE codex_file_progress;

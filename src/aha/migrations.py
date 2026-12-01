@@ -12,8 +12,8 @@ from .domain import AppError
 if TYPE_CHECKING:
     from .storage import Store
 
-SCHEMA_VERSION = 6
-SUPPORTED_BACKUP_SCHEMAS = (3, 4, 5, SCHEMA_VERSION)
+SCHEMA_VERSION = 7
+SUPPORTED_BACKUP_SCHEMAS = (3, 4, 5, 6, SCHEMA_VERSION)
 MONTHLY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS monthly_usage_stats(month TEXT NOT NULL,
  project_id TEXT NOT NULL,model TEXT NOT NULL,kind TEXT NOT NULL,state TEXT NOT NULL,
@@ -148,7 +148,47 @@ CREATE INDEX codex_history_rollup_day ON usage_records(day)
  WHERE kind='rollup' AND suppressed=0;
 """
 SCHEMA_V5 = SCHEMA_V4 + CODEX_SCHEMA + LEGACY_ROLLUP_INDEX
-SCHEMA = SCHEMA_V4 + CODEX_SCHEMA
+SCHEMA_V6 = SCHEMA_V4 + CODEX_SCHEMA
+QUOTA_SCHEMA = """
+INSERT INTO settings VALUES('quota_revision','0');
+CREATE TABLE codex_quota_sources(source_id TEXT PRIMARY KEY,since_at INTEGER NOT NULL
+ CHECK(since_at>=0),confirmed_at TEXT NOT NULL,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+ until_at INTEGER CHECK(until_at>=since_at));
+CREATE TABLE codex_quota_file_progress(source_id TEXT NOT NULL REFERENCES codex_quota_sources,
+ path_key TEXT NOT NULL,cursor_json TEXT NOT NULL,PRIMARY KEY(source_id,path_key));
+CREATE TABLE codex_quota_observations(id TEXT PRIMARY KEY,observed_at_us INTEGER NOT NULL
+ CHECK(observed_at_us>=0),resets_at INTEGER NOT NULL CHECK(resets_at>0),
+ used_bp INTEGER NOT NULL CHECK(used_bp BETWEEN 0 AND 10000),plan_type TEXT);
+CREATE INDEX quota_observed_time ON codex_quota_observations(observed_at_us,id);
+CREATE TABLE codex_quota_observation_sources(observation_id TEXT NOT NULL
+ REFERENCES codex_quota_observations,source_id TEXT NOT NULL REFERENCES codex_quota_sources,
+ PRIMARY KEY(observation_id,source_id));
+CREATE TABLE codex_quota_record_links(observation_id TEXT NOT NULL
+ REFERENCES codex_quota_observations,record_key TEXT NOT NULL,source_id TEXT NOT NULL
+ REFERENCES codex_quota_sources,PRIMARY KEY(observation_id,record_key,source_id));
+CREATE INDEX quota_links_record ON codex_quota_record_links(record_key,observation_id);
+CREATE TABLE codex_quota_record_exclusions(record_key TEXT NOT NULL,source_id TEXT NOT NULL
+ REFERENCES codex_quota_sources,PRIMARY KEY(record_key,source_id));
+CREATE INDEX quota_alias_target ON record_aliases(canonical_key,alias_key);
+CREATE TABLE codex_quota_cycles(id TEXT PRIMARY KEY,anchor_at INTEGER NOT NULL,
+ scheduled_at INTEGER NOT NULL,identity_observation_id TEXT NOT NULL
+ REFERENCES codex_quota_observations,first_observation_id TEXT NOT NULL
+ REFERENCES codex_quota_observations,last_observation_id TEXT NOT NULL
+ REFERENCES codex_quota_observations,first_observed_at_us INTEGER NOT NULL,
+ last_observed_at_us INTEGER NOT NULL,start_earliest_us INTEGER,start_latest_us INTEGER NOT NULL,
+ end_earliest_us INTEGER,end_latest_us INTEGER,natural INTEGER NOT NULL CHECK(natural IN (0,1)),
+ partial INTEGER NOT NULL CHECK(partial IN (0,1)),visible INTEGER NOT NULL CHECK(visible IN (0,1)));
+CREATE INDEX quota_visible_cycles ON codex_quota_cycles(visible,first_observed_at_us,id);
+CREATE INDEX quota_cycle_anchors ON codex_quota_cycles(anchor_at,first_observed_at_us);
+CREATE TABLE codex_quota_cycle_samples(observation_id TEXT PRIMARY KEY
+ REFERENCES codex_quota_observations,cycle_id TEXT NOT NULL REFERENCES codex_quota_cycles);
+CREATE INDEX quota_cycle_samples ON codex_quota_cycle_samples(cycle_id,observation_id);
+CREATE TABLE codex_quota_reason_events(id INTEGER PRIMARY KEY,cycle_id TEXT NOT NULL
+ REFERENCES codex_quota_cycles,kind TEXT CHECK(kind IN ('natural','card','direct')),
+ confirmed_at TEXT NOT NULL,quota_revision INTEGER NOT NULL);
+CREATE INDEX quota_reason_history ON codex_quota_reason_events(cycle_id,id);
+"""
+SCHEMA = SCHEMA_V6 + QUOTA_SCHEMA
 DETAIL_ONLY_GUARDS = (
     """CREATE TRIGGER usage_records_detail_insert BEFORE INSERT ON usage_records
     WHEN NEW.kind!='detail' BEGIN SELECT RAISE(ABORT,'aha_detail_required'); END""",
@@ -169,7 +209,8 @@ def schema_definition(
     connection = sqlite3.connect(":memory:")
     try:
         connection.executescript(
-            {3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5, SCHEMA_VERSION: SCHEMA}[version]
+            {3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5, 6: SCHEMA_V6,
+             SCHEMA_VERSION: SCHEMA}[version]
         )
         initialize_monthly(connection)
         if version <= 5:
@@ -181,7 +222,7 @@ def schema_definition(
         from . import batches
 
         batches.initialize_schema(connection)
-        if version == SCHEMA_VERSION:
+        if version >= 6:
             connection.execute(ARCHIVED_CLAIM_INDEX)
         tables = {
             str(row[0]): [tuple(column) for column in connection.execute(
@@ -388,8 +429,13 @@ def upgrade(connection: sqlite3.Connection, version: int, now: str) -> None:
         for statement in (CODEX_SCHEMA + LEGACY_ROLLUP_INDEX).split(";"):
             if statement.strip():
                 connection.execute(statement)
-    validate_structure(connection, 5)
-    _retire_rollups(connection)
+    if version <= 5:
+        validate_structure(connection, 5)
+        _retire_rollups(connection)
+    validate_structure(connection, 6)
+    for statement in QUOTA_SCHEMA.split(";"):
+        if statement.strip():
+            connection.execute(statement)
     connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     validate_structure(connection, SCHEMA_VERSION)
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:

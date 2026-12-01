@@ -14,20 +14,28 @@ import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, build_opener
 
 from native_usage_fixtures import write_rollout
+from quota_usage_fixtures import (
+    CARD_DUE,
+    DIRECT_DUE,
+    EDGE_RESPONSE,
+    NATURAL_DUE,
+    write_quota_rollout,
+)
 from test_reconciliation_batch import legacy_native_row
 from test_sources import detail, price, rollup
 from test_storage_helpers import source_data
 
 from aha import __version__
+from aha.codex_source_io import CodexSource, source_files
 from aha.domain import AppError, build_source_data
 from aha.server import JSON_LIMIT, create_server
 from aha.sync import _Stager
@@ -324,6 +332,218 @@ class HTTPTests(unittest.TestCase):
         self.assertNotIn(self.server.app.bootstrap_token, payload.decode())
         self.assertEqual(self.request("GET", "/app.js")[0], 200)
         self.assertEqual(self.request("GET", "/licenses")[0], 200)
+
+    def test_quota_http_backfills_and_keeps_each_reset_window_independent(self) -> None:
+        self.enterContext(patch(
+            "aha.time_ranges.current_time",
+            return_value=datetime.fromisoformat("2026-12-01T10:00:00+08:00"),
+        ))
+        write_quota_rollout(self.source_root, compressed=True)
+        self.configure_windows()
+        usage_job = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(usage_job["status"], "completed", usage_job)
+        self.assertEqual(usage_job["result"]["new_count"], 14)
+        with self.server.app.store.read_connection() as connection:
+            facts_before = [tuple(row) for row in connection.execute(
+                "SELECT record_key,version_id FROM usage_records ORDER BY record_key"
+            )]
+            cursors_before = [tuple(row) for row in connection.execute(
+                "SELECT * FROM codex_file_progress"
+            )]
+
+        endpoint = "/api/quota-cycles"
+        self.assertEqual(self.request("GET", endpoint, authenticated=False)[0], 401)
+        self.assertEqual(self.request("GET", "/quota-cycles.js")[0], 200)
+        self.assertEqual(self.request("GET", endpoint + "?kind=card&kind=direct")[0], 400)
+        self.assertEqual(self.request("GET", endpoint + "?size=0")[0], 400)
+        initial = self.json("GET", endpoint)
+        self.assertEqual(initial["cycles"], [])
+        self.assertTrue(initial["scope"]["required"])
+        source_id = initial["scope"]["sources"][0]["id"]
+        configuration = {
+            "source_ids": [source_id], "since": None,
+            "expected_revision": initial["scope"]["revision"],
+        }
+        self.assertEqual(
+            self.request("POST", "/api/quota-scope", configuration, {"X-AHA-CSRF": "bad"})[0],
+            403,
+        )
+        configured = self.json("POST", "/api/quota-scope", configuration)
+        self.assertFalse(configured["required"])
+        self.assertEqual(self.json("POST", "/api/quota-scope", configuration), configured)
+        collected = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(collected["status"], "completed", collected)
+        self.assertEqual(collected["result"]["new_count"], 0)
+        quota = collected["sources"][0]["quota"]
+        self.assertEqual(quota["status"], "completed", quota)
+        self.assertEqual(quota["observations"], 13)
+        self.assertNotIn("quota-private-sentinel", json.dumps(collected))
+        with self.server.app.store.read_connection() as connection:
+            self.assertEqual(facts_before, [tuple(row) for row in connection.execute(
+                "SELECT record_key,version_id FROM usage_records ORDER BY record_key"
+            )])
+            self.assertEqual(cursors_before, [tuple(row) for row in connection.execute(
+                "SELECT * FROM codex_file_progress"
+            )])
+
+        listing = self.json("GET", endpoint)
+        cycles = {cycle["scheduled_at"]: cycle for cycle in listing["cycles"]}
+        self.assertEqual(len(cycles), 4, listing)
+        natural, direct, card = cycles[NATURAL_DUE], cycles[DIRECT_DUE], cycles[CARD_DUE]
+        self.assertEqual(natural["quota"]["used_percent"], 60)
+        self.assertEqual(natural["kind"], "natural")
+        self.assertEqual(natural["status"], "early")
+        self.assertEqual(direct["kind"], "unknown")
+        self.assertEqual(card["kind"], "unknown")
+        self.assertEqual(listing["scope"]["sources"][0]["quota"]["status"], "completed")
+
+        self.assertEqual(self.request("GET", endpoint + "?summary=false")[0], 400)
+        catalog = self.json("GET", endpoint + "?kind=natural&summary=0&size=1")
+        self.assertEqual(catalog["cycles"][0]["id"], natural["id"])
+        self.assertNotIn("total_tokens", catalog["cycles"][0])
+        compare_path = endpoint + "/compare?"
+        parameters = {
+            "kind": "natural", "ids": natural["id"], "as_of": catalog["as_of"],
+            "revision": catalog["revision"],
+        }
+        compare_url = compare_path + urlencode(parameters)
+        self.assertEqual(self.request("GET", compare_url, authenticated=False)[0], 401)
+        self.assertEqual(self.json("GET", compare_url)["cycles"], [natural])
+        for invalid, status in (
+            ({"ids": direct["id"]}, 409),
+            ({"ids": natural["id"] + "," + natural["id"]}, 400),
+            ({"ids": ",".join(f"cycle-{index}" for index in range(25))}, 400),
+            ({"ids": "../not-an-id"}, 400),
+            ({"revision": ""}, 400),
+            ({"kind": "bad"}, 400),
+        ):
+            self.assertEqual(self.request("GET", compare_path + urlencode({
+                **parameters, **invalid,
+            }))[0], status, invalid)
+
+        def details_url(
+            cycle_id: str, overview: dict[str, Any], **query: Any
+        ) -> str:
+            filters = {"as_of": overview["as_of"], "revision": overview["revision"], **query}
+            return endpoint + "/" + cycle_id + "/details?" + urlencode(filters)
+
+        direct_path = endpoint + "/" + direct["id"]
+        before = self.json("GET", direct_path)
+        view_url = details_url(direct["id"], before, view="pending")
+        pending = self.json("GET", view_url)["rows"]
+        self.assertIn(EDGE_RESPONSE, {row["time"] for row in pending})
+        large = self.json("GET", details_url(direct["id"], before))["rows"]
+        self.assertNotIn(EDGE_RESPONSE, {row["time"] for row in large})
+        self.assertEqual(sum(int(row["total_tokens"]) for row in large),
+                         int(before["summary"]["total_tokens"]))
+        first = self.json("GET", details_url(direct["id"], before, size=1))
+        second = self.json("GET", details_url(direct["id"], before, size=1,
+                                              cursor=first["next_cursor"]))
+        self.assertNotEqual(first["rows"][0]["record_key"], second["rows"][0]["record_key"])
+        self.assertEqual(self.json("GET", direct_path + "/evidence")["cycle"]["id"], direct["id"])
+
+        confirmed = self.json("POST", direct_path + "/reason", {
+            "kind": "direct", "expected_revision": listing["quota_revision"],
+        })
+        self.assertEqual(self.request("GET", view_url)[0], 409)
+        self.assertEqual(self.request("GET", compare_url)[0], 409)
+        self.assertEqual(
+            [cycle["id"] for cycle in self.json("GET", endpoint + "?kind=direct")["cycles"]],
+            [direct["id"]],
+        )
+        self.json("POST", endpoint + "/" + card["id"] + "/reason", {
+            "kind": "card", "expected_revision": confirmed["quota_revision"],
+        })
+        self.assertEqual(self.json("GET", direct_path)["summary"], before["summary"])
+        repeat_job = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(repeat_job["sources"][0]["quota"]["observations"], 0)
+        self.assertEqual(self.json("GET", endpoint + "?kind=card")["cycles"][0]["id"], card["id"])
+
+    def test_rebinding_a_source_requires_new_quota_confirmation(self) -> None:
+        write_quota_rollout(self.source_root)
+        self.configure_windows()
+        initial = self.json("GET", "/api/quota-cycles")["scope"]
+        self.json("POST", "/api/quota-scope", {
+            "source_ids": [initial["sources"][0]["id"]],
+            "since": None, "expected_revision": initial["revision"],
+        })
+        new_root = self.root / "another-source"
+        write_quota_rollout(new_root)
+        self.json("POST", "/api/codex-sources", {"kind": "windows", "root": str(new_root)})
+        updated = self.json("GET", "/api/quota-cycles")["scope"]
+        self.assertTrue(updated["required"])
+        self.assertFalse(updated["sources"][0]["selected"])
+        self.assertNotEqual(updated["sources"][0]["id"], initial["sources"][0]["id"])
+        job = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertNotIn("quota", job["sources"][0])
+
+    def test_quota_catalog_and_source_settings_share_one_read_snapshot(self) -> None:
+        from aha.quota_cycles import list_cycles
+
+        store = self.server.app.store
+
+        def update_between_queries(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            listed = list_cycles(*args, **kwargs)
+            with store._transaction():
+                store._db.execute(
+                    "UPDATE settings SET value='19' WHERE key='quota_revision'"
+                )
+            return listed
+
+        with patch("aha.quota_cycles.list_cycles", side_effect=update_between_queries):
+            response = self.json("GET", "/api/quota-cycles")
+        self.assertEqual(response["quota_revision"], response["scope"]["revision"])
+        self.assertEqual(self.json("GET", "/api/quota-cycles")["quota_revision"], 19)
+
+    def test_disabled_quota_source_keeps_old_usage_and_excludes_later_usage(self) -> None:
+        read_time = datetime.fromisoformat("2026-12-01T10:00:00+08:00")
+        self.enterContext(patch("aha.time_ranges.current_time", return_value=read_time))
+        write_quota_rollout(self.source_root)
+        self.configure_windows()
+        wsl = self.root / "synthetic-wsl"
+        write_rollout(
+            wsl, 1, session="019aa0bf-0730-7000-8000-000000000041",
+            start=datetime.fromisoformat("2026-12-01T07:00:00+08:00"),
+        )
+
+        @contextmanager
+        def synthetic_sources(source: CodexSource, check: Any):
+            local = CodexSource("windows", str(wsl)) if source.kind == "wsl" else source
+            with source_files(local, check) as files:
+                yield files
+
+        self.enterContext(patch("aha.codex_sessions.source_files", side_effect=synthetic_sources))
+        self.json("POST", "/api/codex-sources", {
+            "kind": "wsl", "root": "/tmp/synthetic", "distribution": "Fixture",
+        })
+        cycle_endpoint = "/api/quota-cycles"
+        scope = self.json("GET", cycle_endpoint)["scope"]
+        self.json("POST", "/api/quota-scope", {
+            "source_ids": [source["id"] for source in scope["sources"]],
+            "expected_revision": scope["revision"],
+        })
+        initial = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(initial["status"], "completed", initial)
+        self.assertIn("暂无可核实的主周额度快照", initial["sources"][1]["quota"]["message"])
+        listing = self.json("GET", cycle_endpoint)
+        card = next(item for item in listing["cycles"] if item["scheduled_at"] == CARD_DUE)
+        self.assertEqual(card["record_count"], 3)
+        self.assertEqual(card["total_tokens"], "180")
+        windows_id = next(
+            item["id"] for item in listing["scope"]["sources"] if item["kind"] == "windows"
+        )
+        cutoff = datetime.fromisoformat("2026-12-01T07:45:00+08:00")
+        with patch("aha.time_ranges.current_time", return_value=cutoff):
+            self.json("POST", "/api/quota-scope", {
+                "source_ids": [windows_id], "expected_revision": listing["scope"]["revision"],
+            })
+        write_rollout(wsl, 2, session="019aa0bf-0730-7000-8000-000000000042", start=cutoff)
+        next_sync = self.wait_sync(self.json("POST", "/api/sync", {}))
+        self.assertEqual(next_sync["result"]["new_count"], 2, next_sync)
+        self.assertNotIn("quota", next_sync["sources"][1])
+        current = self.json("GET", cycle_endpoint + "/" + card["id"])
+        self.assertEqual(current["summary"]["record_count"], 3)
+        self.assertEqual(current["summary"]["total_tokens"], "180")
 
     def test_startup_is_once_per_launch_and_queries_are_not_locked_by_sync(self) -> None:
         write_rollout(self.source_root, 1)
