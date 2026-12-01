@@ -40,3 +40,12 @@
 ## v0.10.0 发版准备
 
 用户实际使用桌面优化版后确认开启方式切换提速，并要求准备发版。另行确认了这一优化版的 Windows 托盘双击重开、右键打开和退出三项均正常。 [维护者实点确认](research/tray-owner-confirmation.json)
+
+## v0.10.0 正式发布
+
+维护者确认发布后合并了发布 PR #24。v0.10.0 于 2026 年 12 月 1 日 13:54:31（北京时间）在 GitHub 正式公开。标签和发布构建对应提交 `dc6e67804c7fdff1af31f46010475a58ca5d7f9d`。发布工作流通过了 Windows 目录版和单文件版的构建及自动验收。 [发布 PR #24](https://github.com/NightingaleWK/aha/pull/24) · [发布工作流](https://github.com/NightingaleWK/aha/actions/runs/46583979015) · [正式发布页](https://github.com/NightingaleWK/aha/releases/tag/v0.10.0)
+
+## Windows x64 单文件下载验收
+
+- 归档时再次从公开 GitHub 链接完整下载 `aha-0.10.0-windows-x64.exe`。HTTP 返回 200，文件共 13,042,987 字节。SHA-256 为 `e41f790248c064ae76b05ce0404e3d31bcf4fc16cf9d3e3c18a2cdfbbd01618e`，与公开校验清单和构建信息一致。 [单文件 EXE](https://github.com/NightingaleWK/aha/releases/download/v0.10.0/aha-0.10.0-windows-x64.exe) · [SHA256SUMS.txt](https://github.com/NightingaleWK/aha/releases/download/v0.10.0/SHA256SUMS.txt) · [build-info.json](https://github.com/NightingaleWK/aha/releases/download/v0.10.0/build-info.json)
+- 正式构建使用 Windows x64、Python 3.15.2 和 SQLite 3.53.4。发版当天，从 GitHub 下载的成品和与其 SHA-256 相同的桌面副本各通过 19 项 Windows 原生检查，涵盖 PE 版本 0.10.0、实际 HTTP、备份及原包校验、重复启动和退出清理。
