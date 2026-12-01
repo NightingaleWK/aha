@@ -1,0 +1,301 @@
+{
+  "date": "2026-12-01T11:11:40+08:00",
+  "fixture": {
+    "cycles": 24,
+    "details": 96000,
+    "details_per_cycle": 4000,
+    "paired_observations": 24000,
+    "platforms": [
+      "windows",
+      "wsl"
+    ],
+    "synthetic": true,
+    "windows_fixture_sha256": "95e3a4f98d9ff79bb246176facd54f64ede54c1630ab0e27f01fbd4dac86b7ba"
+  },
+  "windows_comparison": {
+    "previous_build_sha256": "f5558186d815c8891fb4101b8760ee5478e1680d68092f24972a53c154467bda",
+    "previous": {
+      "rounds": 6,
+      "filter_to_details_median_ms": 17844.55,
+      "endpoint_medians_ms": {
+        "list": 15193.65,
+        "overview": 1309.4,
+        "details": 1269.55
+      },
+      "browser": "158.0.8127.89",
+      "validations": {
+        "four_filtered_types": false,
+        "comparison_loaded_on_demand": false,
+        "comparison_more_same_snapshot": false,
+        "selection_from_deep_comparison": false
+      },
+      "report_sha256": "80bb2324f4578878cd73e950a0d382460bce854c7de93dd44b91cfcb5e1d86ae"
+    },
+    "optimized": {
+      "rounds": 6,
+      "filter_to_details_median_ms": 566.45,
+      "endpoint_medians_ms": {
+        "list": 7.75,
+        "overview": 247.0,
+        "details": 212.55
+      },
+      "browser": "158.0.8127.89",
+      "validations": {
+        "four_filtered_types": true,
+        "comparison_loaded_on_demand": true,
+        "comparison_more_same_snapshot": true,
+        "selection_from_deep_comparison": true
+      },
+      "report_sha256": "d97680f20eeff595ea525db61fae65189fc0128285eb084dd34453cc4497fefb"
+    },
+    "method": "Same Windows host and Chrome. Six real selector changes, alternating natural and all."
+  },
+  "store_comparison": {
+    "previous_median_ms": {
+      "list": 6954.091,
+      "overview": 610.587,
+      "details": 585.688
+    },
+    "optimized_median_ms": {
+      "list": 3.072,
+      "overview": 141.105,
+      "details": 115.604
+    },
+    "selected_counts_equal": true,
+    "rounds": 8
+  },
+  "build_source": {
+    "base_sha": "57d999e72f4e53744add3b078be05ea7c45b9bf6",
+    "files_matched": 95,
+    "tree_digest": "f4169386a2e85d050899057dab8d4fa640ed02e8561ad671c79ade41aef969d7"
+  },
+  "testing": {
+    "python_wsl": {
+      "executed": 445,
+      "passed": 443,
+      "skipped_native_tray": 2
+    },
+    "native_python": {
+      "executed": 27,
+      "passed": 27
+    },
+    "node": {
+      "executed": 106,
+      "passed": 106
+    },
+    "ruff": true,
+    "strict_mypy": true
+  },
+  "stages": {
+    "directory": {
+      "exe_sha256": "578401d959d682cd982105b0fa714a8d81fdaf528fa6d1ed2d4848e54cb41e34",
+      "verified_at": "2026-12-01T11:08:05+08:00",
+      "native_scopes": [
+        "native-exe",
+        "pe-version",
+        "http-authentication",
+        "resource-bytes",
+        "codex-windows-incremental",
+        "codex-archive-idempotence",
+        "unavailable-source-history-preserved",
+        "legacy-endpoints-retired",
+        "codex-configured-startup",
+        "usage-projection-23",
+        "full-backup-download",
+        "chunked-backup-upload",
+        "new-directory-restore",
+        "restored-source-rebinding",
+        "restored-repeat-sync-idempotence",
+        "frozen-material",
+        "same-directory-reopen",
+        "persistent-restart",
+        "shutdown-cleanup"
+      ],
+      "material_sha256": "d73e15fe211c73ac4d6051e3b80b3f3cfe1cb8af4244fa7a11a47dba99c4193a",
+      "native_report_sha256": "6615cd9a9bcc526816d502a62973a85f46ed83e39d10d1c4bd11b73934e8a814",
+      "browser": {
+        "rounds": 0,
+        "browser": "158.0.8127.89",
+        "validations": {
+          "four_filtered_types": true,
+          "comparison_loaded_on_demand": true,
+          "comparison_more_same_snapshot": true,
+          "selection_from_deep_comparison": true
+        },
+        "report_sha256": "6d55cb904766a52ff0c84f7910e1508218fe42f613381a655108c74ec8cd4658"
+      },
+      "excel": {
+        "excel_version": "16.0",
+        "verified": true,
+        "files": [
+          {
+            "csv": "detail",
+            "rows": 3,
+            "columns": 23,
+            "exact_cells": true,
+            "no_formulas": true
+          },
+          {
+            "csv": "daily",
+            "rows": 1,
+            "columns": 13,
+            "exact_cells": true,
+            "no_formulas": true
+          }
+        ],
+        "report_sha256": "cf9324fa12263be73d6d86b8cbd4282c398120113927234298d4f6f4aee29e0a"
+      },
+      "a4": {
+        "checked": true,
+        "pages": 1,
+        "size_pt": [
+          594.9599609375,
+          841.9199829101562
+        ],
+        "same_reference_cost_and_record_count": true,
+        "sha256": "e960e3820306eb18e8b200fefd752bf44f3b916a2c024f416d04583c4606b971",
+        "render_visually_checked": true,
+        "report_sha256": "5ee7c6ea2dee189214b5b9dc6e665acc62f543970b1f050a87537fbc5a1f8abb"
+      }
+    },
+    "onefile": {
+      "exe_sha256": "648dcd0a7263fa6cc46bf3bba6002e379dd44388de1e892ec6f2f2142f07e08b",
+      "verified_at": "2026-12-01T11:09:30+08:00",
+      "native_scopes": [
+        "native-exe",
+        "pe-version",
+        "http-authentication",
+        "resource-bytes",
+        "codex-windows-incremental",
+        "codex-archive-idempotence",
+        "unavailable-source-history-preserved",
+        "legacy-endpoints-retired",
+        "codex-configured-startup",
+        "usage-projection-23",
+        "full-backup-download",
+        "chunked-backup-upload",
+        "new-directory-restore",
+        "restored-source-rebinding",
+        "restored-repeat-sync-idempotence",
+        "frozen-material",
+        "same-directory-reopen",
+        "persistent-restart",
+        "shutdown-cleanup"
+      ],
+      "material_sha256": "758674eb291bc2535abfda48b684d371a867637a63417b483710a56b0cff2d24",
+      "native_report_sha256": "147fd07d1d176ff76d624b4046e3e16dc0e325d7bb641bab10463a3c5e64068f",
+      "browser": {
+        "rounds": 6,
+        "filter_to_details_median_ms": 566.45,
+        "endpoint_medians_ms": {
+          "list": 7.75,
+          "overview": 247.0,
+          "details": 212.55
+        },
+        "browser": "158.0.8127.89",
+        "validations": {
+          "four_filtered_types": true,
+          "comparison_loaded_on_demand": true,
+          "comparison_more_same_snapshot": true,
+          "selection_from_deep_comparison": true
+        },
+        "report_sha256": "d97680f20eeff595ea525db61fae65189fc0128285eb084dd34453cc4497fefb"
+      },
+      "excel": {
+        "excel_version": "16.0",
+        "verified": true,
+        "files": [
+          {
+            "csv": "detail",
+            "rows": 3,
+            "columns": 23,
+            "exact_cells": true,
+            "no_formulas": true
+          },
+          {
+            "csv": "daily",
+            "rows": 1,
+            "columns": 13,
+            "exact_cells": true,
+            "no_formulas": true
+          }
+        ],
+        "report_sha256": "cf9324fa12263be73d6d86b8cbd4282c398120113927234298d4f6f4aee29e0a"
+      },
+      "a4": {
+        "checked": true,
+        "pages": 1,
+        "size_pt": [
+          594.9599609375,
+          841.9199829101562
+        ],
+        "same_reference_cost_and_record_count": true,
+        "sha256": "43cae0a5eb8e778e3cd7b417da68c731c4df0fe300e2edb860a8e64b70c0c3a3",
+        "render_visually_checked": true,
+        "report_sha256": "8c49f94bd3bd91e0d4d907e4cc68e3a5bcb5516150148d9eb01bfc9953cf72df"
+      }
+    },
+    "desktop": {
+      "exe_sha256": "648dcd0a7263fa6cc46bf3bba6002e379dd44388de1e892ec6f2f2142f07e08b",
+      "verified_at": "2026-12-01T11:10:27+08:00",
+      "native_scopes": [
+        "native-exe",
+        "pe-version",
+        "http-authentication",
+        "resource-bytes",
+        "codex-windows-incremental",
+        "codex-archive-idempotence",
+        "unavailable-source-history-preserved",
+        "legacy-endpoints-retired",
+        "codex-configured-startup",
+        "usage-projection-23",
+        "full-backup-download",
+        "chunked-backup-upload",
+        "new-directory-restore",
+        "restored-source-rebinding",
+        "restored-repeat-sync-idempotence",
+        "frozen-material",
+        "same-directory-reopen",
+        "persistent-restart",
+        "shutdown-cleanup"
+      ],
+      "material_sha256": "9c65d31b37e1bf6e6252b31eb876456155f54375eb2f8a94315c6290612422f0",
+      "native_report_sha256": "80fb81a9c0d656b15b38f17044825681389b11eb638c0a0f0ca658c311777fb4",
+      "browser": {
+        "rounds": 2,
+        "filter_to_details_median_ms": 632.6,
+        "endpoint_medians_ms": {
+          "list": 8.45,
+          "overview": 259.2,
+          "details": 216.4
+        },
+        "browser": "158.0.8127.89",
+        "validations": {
+          "four_filtered_types": true,
+          "comparison_loaded_on_demand": true,
+          "comparison_more_same_snapshot": true,
+          "selection_from_deep_comparison": true
+        },
+        "report_sha256": "1f44454627f23e2f9cf784e554d14ac8ab84e4fe27d2e51cbfd1054fea997662"
+      }
+    }
+  },
+  "runtime": {
+    "runtime_sha256": "2d64ab084e0aa6c3d8ffab874ef7a08fd35b4fbf452dc1353e89d06dc7ea8642",
+    "product_fingerprints": {
+      "full": "9d2d19ced99c1740da96fe977c479803948c08fec83f359d755808eaa6d6df0a",
+      "tray": "edd6a8248034e465043b30b1fc944ef154f80724689c310f413840af40d94206",
+      "materials": "d5a03f9de8302611b4b44731c4f93f9bb80fe12e15cd0d6f72d506b89f63a9c9",
+      "recipe": "bc1b83967159c74e11c8372ca9a5c8d596efb345a05735ef944f0d7f613402df"
+    }
+  },
+  "desktop": {
+    "filename": "aha-周期统计优化.exe",
+    "sha256": "648dcd0a7263fa6cc46bf3bba6002e379dd44388de1e892ec6f2f2142f07e08b",
+    "bytes": 12318630,
+    "side_by_side": true,
+    "prior_active": true
+  },
+  "physical_tray_pending": true,
+  "cloud_candidate_pending": true
+}
