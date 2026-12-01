@@ -35,6 +35,8 @@ function page() {
       const matches = [];
       function visit(element) {
         if (selector === "input:checked" && element.type === "checkbox" && element.checked) matches.push(element);
+        const attribute = selector.match(/^\[(data-[a-z-]+)\]$/)?.[1];
+        if (attribute && element.attributes.has(attribute)) matches.push(element);
         if (selector.startsWith(".") && element.className?.split(" ").includes(selector.slice(1))) matches.push(element);
         element.children.forEach(visit);
       }
@@ -96,6 +98,21 @@ function page() {
     return {setDisabled() {}, markPending() {}, setResolved() {},
       getIntent() { return intent; }, setIntent(value) { intent = value; }};
   };
+  const quotaSelect = (id) => context.document.getElementById("quota-" + id);
+  for (const id of ["kind", "project", "model"]) quotaSelect(id).value = "all";
+  for (const [id, attribute, property, values] of [
+    ["metrics", "data-quota-metric", "quotaMetric", ["quota", "tokens", "requests"]],
+    ["detail-views", "data-quota-view", "quotaView", ["matched", "pending"]],
+  ]) {
+    quotaSelect(id).append(...values.map((value, index) => {
+      const button = new Element();
+      button.dataset[property] = value;
+      button.setAttribute(attribute, value);
+      button.setAttribute("aria-pressed", String(index === 0));
+      return button;
+    }));
+  }
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/aha/web/quota-cycles.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/aha/web/app.js"), "utf8"), context);
   const evaluate = (code) => vm.runInContext(code, context);
   evaluate(`state.busy = false; state.ledger = {};
@@ -2096,4 +2113,394 @@ test("advanced page selection never includes directory-managed records", () => {
   app.evaluate(`state.config.projects = [{id: "managed-project", directory_managed: true}];
     $("association-filter-project").value = "all"; syncAssociationActions();`);
   assert.equal(app.evaluate('$("association-all-filtered").disabled'), true);
+});
+
+const quotaStart = "2026-11-26T16:35:00+08:00";
+const quotaEnd = "2026-12-03T16:35:00+08:00";
+const quotaAsOf = "2026-12-01T11:03:41+08:00";
+const quotaTick = () => new Promise((resolve) => setImmediate(resolve));
+
+function sampleCycle(id = "cycle-1", kind = "unknown") {
+  return {
+    id, kind, kind_basis: kind === "natural" ? "inferred" : "unknown", status: "active",
+    start: {earliest: quotaStart, latest: quotaStart}, end: null,
+    scheduled_at: quotaEnd, as_of: quotaAsOf,
+    quota: {used_percent: 40, observed_at: quotaAsOf}, duration_seconds: 3000,
+    record_count: 2, pending_count: 1, total_tokens: "9007199254740993", coverage: "confirmed",
+  };
+}
+function sampleScope(overrides = {}) {
+  return {required: false, since: null, revision: 4, sources: [
+    {id: "windows-1", kind: "windows", label: "窗口来源", selected: true, since: null},
+  ], ...overrides};
+}
+function quotaCatalog(cycles, scope = sampleScope()) {
+  return {
+    cycles: cycles.map(({record_count, pending_count, total_tokens, coverage, ...descriptor}) => descriptor),
+    current_cycle_id: cycles[0]?.id || null, next_cursor: null, quota_revision: 4, scope,
+    as_of: quotaAsOf, revision: "quota-list",
+  };
+}
+function quotaOverview(cycle = sampleCycle()) {
+  return {cycle, quota_revision: 4, revision: "quota-view", as_of: quotaAsOf,
+    summary: {record_count: 2, request_count: "2", total_tokens: cycle.total_tokens, pending_count: 1},
+    options: {projects: [{id: "project-1", name: "项目 1"}], models: ["model-1"]},
+    projects: [{id: "project-1", name: "项目 1", total_tokens: cycle.total_tokens, record_count: 2}],
+    trend: {quota: [], local: []},
+  };
+}
+function sampleQuotaRow(basis = "time") {
+  return {record_key: "row-1", time: quotaAsOf, project_id: "project-1", project_name: "项目 1", model: "model-1",
+    sources: ["windows", "wsl"], total_tokens: "9007199254740993", fresh_input_tokens: "1",
+    output_tokens: "2", cache_read_tokens: "3", cache_creation_tokens: "0",
+    basis, candidate_cycle_ids: basis === "pending" ? ["cycle-1"] : [],
+  };
+}
+function takeQuota(app, pathname, match = () => true) {
+  const request = app.pendingRequests().find((entry) => {
+    const url = new URL(entry.url, "http://localhost");
+    return url.pathname === pathname && match(url.searchParams);
+  });
+  assert.ok(request, "missing quota request " + pathname + " in " + app.pendingUrls().join(", "));
+  return request;
+}
+function compareCell(app, row, column) {
+  return app.evaluate(`$("quota-compare-rows").children[0].children[1].children[${row}].children[${column}].textContent`);
+}
+async function loadQuota(app, cycle = sampleCycle()) {
+  app.evaluate('page("quota")');
+  const list = takeQuota(app, "/api/quota-cycles");
+  app.replyTo(list.url, true, quotaCatalog([cycle]));
+  await quotaTick();
+  const overview = takeQuota(app, "/api/quota-cycles/" + cycle.id);
+  app.replyTo(overview.url, true, quotaOverview(cycle));
+  await quotaTick();
+}
+
+test("cycle filters reject older successful, stale and disconnected reads without invalidating usage", async () => {
+  for (const outcome of ["success", "stale", "disconnect"]) {
+    const app = page();
+    app.evaluate('page("quota")');
+    const older = takeQuota(app, "/api/quota-cycles", (params) => params.get("kind") === "all");
+    app.evaluate('$("quota-kind").value = "card"; $("quota-kind").emit("change");');
+    const newer = takeQuota(app, "/api/quota-cycles", (params) => params.get("kind") === "card");
+    assert.equal(new URL(newer.url, "http://localhost").searchParams.get("summary"), "0");
+    assert.equal(new URL(older.url, "http://localhost").searchParams.get("summary"), "0");
+    app.replyTo(newer.url, true, quotaCatalog([sampleCycle("new-cycle", "card")]));
+    await quotaTick();
+    if (outcome === "disconnect") app.disconnectTo(older.url);
+    else app.replyTo(older.url, outcome === "success", outcome === "success" ? quotaCatalog([sampleCycle("old-cycle")])
+      : {code: "data_changed", message: "旧读取已经失效"});
+    await quotaTick();
+    assert.equal(app.evaluate('$("quota-cycle").value'), "new-cycle");
+    assert.equal(app.evaluate('$("quota-read-error").hidden'), true);
+    assert.equal(app.evaluate("state.analysis.analysis_id"), "old");
+    const overview = takeQuota(app, "/api/quota-cycles/new-cycle");
+    assert.equal(app.pendingUrls().some((url) => url.startsWith("/api/quota-cycles/compare")), false);
+    app.replyTo(overview.url, true, quotaOverview(sampleCycle("new-cycle", "card")));
+    await quotaTick();
+    const details = takeQuota(app, "/api/quota-cycles/new-cycle/details");
+    app.replyTo(details.url, true, {rows: [], next_cursor: null, prev_cursor: null});
+    await quotaTick();
+    assert.equal(app.evaluate('$("quota-balance").textContent'), "60%");
+    assert.match(app.evaluate('$("quota-summary").textContent'), /9,007,199,254,740,993 Token/);
+  }
+});
+
+test("quota comparison loads exact totals only when open and keeps one catalog snapshot", async () => {
+  const app = page();
+  const current = sampleCycle();
+  const previous = {...sampleCycle("older-cycle", "natural"), record_count: 0, total_tokens: "0"};
+  app.evaluate('page("quota")');
+  const catalog = takeQuota(app, "/api/quota-cycles");
+  app.replyTo(catalog.url, true, quotaCatalog([current, previous]));
+  await quotaTick();
+  assert.equal(app.pendingUrls().some((url) => url.startsWith("/api/quota-cycles/compare")), false);
+
+  app.evaluate('$("quota-open-compare").emit("click")');
+  const comparison = takeQuota(app, "/api/quota-cycles/compare");
+  const params = new URL(comparison.url, "http://localhost").searchParams;
+  assert.deepEqual(Object.fromEntries(params), {
+    kind: "all", ids: "cycle-1,older-cycle", as_of: quotaAsOf, revision: "quota-list",
+  });
+  assert.equal(app.evaluate('$("quota-compare-rows").getAttribute("aria-busy")'), "true");
+  assert.equal(compareCell(app, 1, 3), "—");
+  app.disconnectTo(comparison.url);
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-compare-retry").hidden'), false);
+  assert.equal(compareCell(app, 0, 4), "—");
+  app.evaluate('$("quota-compare-retry").emit("click")');
+  assert.equal(takeQuota(app, "/api/quota-cycles/compare").url, comparison.url);
+  const firstLink = '$("quota-compare-rows").children[0].children[1].children[0].children[0].children[0].children[0]';
+  app.evaluate(`document.activeElement = ${firstLink};
+    document.activeElement.constructor.prototype.getClientRects = () => [{}];`);
+  app.replyTo(comparison.url, true, {cycles: [current, previous]});
+  await quotaTick();
+  assert.equal(compareCell(app, 0, 3), "9,007,199,254,740,993");
+  assert.equal(compareCell(app, 1, 4), "0");
+  assert.equal(app.evaluate('$("quota-compare-status").hidden'), true);
+  assert.equal(app.evaluate('$("quota-compare-error").hidden'), true);
+  assert.equal(app.evaluate(firstLink + ".focused"), true);
+  app.evaluate('$("quota-compare-dialog").close(); $("quota-open-compare").emit("click");');
+  assert.equal(app.pendingUrls().some((url) => url.startsWith("/api/quota-cycles/compare")), false);
+  assert.equal(compareCell(app, 0, 4), "2");
+});
+
+test("a stale quota comparison refreshes the catalog once before requiring retry", async () => {
+  const app = page();
+  await loadQuota(app);
+  app.evaluate('$("quota-open-compare").emit("click")');
+  let comparison = takeQuota(app, "/api/quota-cycles/compare");
+  const stale = {code: "stale_quota_query", message: "周期资料已变化"};
+  app.replyTo(comparison.url, false, stale);
+  await quotaTick();
+  let catalog = takeQuota(app, "/api/quota-cycles");
+  app.replyTo(catalog.url, true, {...quotaCatalog([sampleCycle()]), revision: "quota-renewed"});
+  await quotaTick();
+  comparison = takeQuota(app, "/api/quota-cycles/compare", (values) => values.get("revision") === "quota-renewed");
+  app.replyTo(comparison.url, false, stale);
+  await quotaTick();
+  assert.equal(app.pendingUrls().some((url) => url.startsWith("/api/quota-cycles?")), false);
+  assert.equal(app.evaluate('$("quota-compare-error").textContent'), stale.message);
+  assert.equal(app.evaluate('$("quota-compare-retry").hidden'), false);
+  app.evaluate('$("quota-compare-retry").emit("click")');
+  catalog = takeQuota(app, "/api/quota-cycles");
+  app.replyTo(catalog.url, true, {...quotaCatalog([sampleCycle()]), revision: "quota-retried"});
+  await quotaTick();
+  comparison = takeQuota(app, "/api/quota-cycles/compare", (values) => values.get("revision") === "quota-retried");
+  app.replyTo(comparison.url, true, {cycles: [sampleCycle()]});
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-compare-error").hidden'), true);
+  assert.equal(compareCell(app, 0, 4), "2");
+});
+
+test("closed quota comparisons cannot replace a new opening-type snapshot", async () => {
+  const app = page();
+  await loadQuota(app);
+  app.evaluate('$("quota-open-compare").emit("click")');
+  const prior = takeQuota(app, "/api/quota-cycles/compare");
+  app.evaluate('$("quota-compare-dialog").close(); $("quota-kind").value = "card"; $("quota-kind").emit("change");');
+  const catalog = takeQuota(app, "/api/quota-cycles", (values) => values.get("kind") === "card");
+  const newer = sampleCycle("card-cycle", "card");
+  app.replyTo(catalog.url, true, {...quotaCatalog([newer]), revision: "card-catalog"});
+  await quotaTick();
+  app.evaluate('$("quota-open-compare").emit("click")');
+  const current = takeQuota(app, "/api/quota-cycles/compare", (values) => values.get("kind") === "card");
+  app.replyTo(prior.url, false, {code: "stale_quota_query", message: "旧对比已失效"});
+  await quotaTick();
+  assert.equal(app.pendingUrls().some((url) => url.startsWith("/api/quota-cycles?")), false);
+  assert.equal(app.evaluate('$("quota-compare-error").hidden'), true);
+  assert.equal(compareCell(app, 0, 3), "—");
+  app.replyTo(current.url, true, {cycles: [newer]});
+  await quotaTick();
+  assert.equal(compareCell(app, 0, 3), "9,007,199,254,740,993");
+});
+
+test("quota cursor navigation and view changes reuse the server cutoff", async () => {
+  const app = page();
+  await loadQuota(app);
+  let details = takeQuota(app, "/api/quota-cycles/cycle-1/details");
+  let params = new URL(details.url, "http://localhost").searchParams;
+  assert.equal(params.get("as_of"), quotaAsOf);
+  assert.equal(params.get("revision"), "quota-view");
+  app.replyTo(details.url, true, {rows: [sampleQuotaRow()], next_cursor: "next-page", prev_cursor: null});
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-next-page").disabled'), false);
+  app.evaluate('$("quota-next-page").emit("click")');
+  details = takeQuota(app, "/api/quota-cycles/cycle-1/details", (values) => values.has("cursor"));
+  params = new URL(details.url, "http://localhost").searchParams;
+  assert.equal(params.get("cursor"), "next-page");
+  assert.equal(params.get("as_of"), quotaAsOf);
+  app.evaluate('$("quota-detail-views").children[1].emit("click")');
+  const pending = takeQuota(app, "/api/quota-cycles/cycle-1/details", (values) => values.get("view") === "pending");
+  const otherStart = "2026-11-24T09:40:00+08:00";
+  app.replyTo(pending.url, true, {
+    rows: [{...sampleQuotaRow("pending"), candidate_cycle_ids: ["cycle-1", "other-kind"]}],
+    next_cursor: null, prev_cursor: null,
+    candidate_cycles: [{...sampleCycle("other-kind", "direct"), start: {earliest: otherStart, latest: otherStart}}],
+  });
+  app.replyTo(details.url, false, {code: "stale_quota_query", message: "旧分页已经失效"});
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-details-error").hidden'), true);
+  assert.equal(app.evaluate('$("quota-pending-note").hidden'), false);
+  assert.equal(app.evaluate('$("quota-summary").textContent'), "待核对 1 条");
+  assert.equal(app.evaluate('$("quota-next-page").disabled'), true);
+  app.evaluate('$("quota-rows").children[0].children[1].children[0].children[0].children[0].emit("click")');
+  const facts = [...app.evaluate('$("quota-record-content").children[1].children.map(field => field.textContent)')];
+  assert.match(facts[facts.indexOf("候选周期") + 1], /11\/24.*09:40/);
+  assert.equal(app.evaluate("state.analysis.analysis_id"), "old");
+});
+
+test("quota scope refresh preserves the draft after conflict and a saved result after refresh failure", async () => {
+  const app = page();
+  app.evaluate('state.csrf = "csrf-test"; page("quota");');
+  const list = takeQuota(app, "/api/quota-cycles");
+  const scope = sampleScope({required: true, sources: [{id: "windows-1", kind: "windows", label: "Windows", selected: false, since: null}]});
+  app.replyTo(list.url, true, quotaCatalog([], scope));
+  await quotaTick();
+  app.evaluate('$("quota-open-scope").emit("click");'
+    + '$("quota-scope-since").value = "2026-12-01";'
+    + '$("quota-scope-sources").children[0].children[0].checked = true;'
+    + '$("quota-scope-sources").emit("change"); $("quota-scope-form").emit("submit");');
+  let save = takeQuota(app, "/api/quota-scope");
+  assert.deepEqual(JSON.parse(save.options.body), {source_ids: ["windows-1"], since: "2026-12-01", expected_revision: 4});
+  assert.equal(save.options.headers["X-AHA-CSRF"], "csrf-test");
+  app.replyTo(save.url, false, {code: "stale_quota_scope", message: "配置已变更"});
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-scope-save").disabled'), true);
+  assert.equal(app.evaluate('$("quota-scope-reload").hidden'), false);
+  app.evaluate('$("quota-scope-reload").emit("click")');
+  const reload = takeQuota(app, "/api/quota-cycles", (params) => params.get("size") === "1");
+  assert.equal(new URL(reload.url, "http://localhost").searchParams.get("summary"), "0");
+  app.replyTo(reload.url, true, quotaCatalog([], {...scope, revision: 5}));
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-scope-since").value'), "2026-12-01");
+  assert.equal(app.evaluate('$("quota-scope-sources").children[0].children[0].checked'), true);
+  app.evaluate('$("quota-scope-form").emit("submit")');
+  save = takeQuota(app, "/api/quota-scope");
+  assert.equal(JSON.parse(save.options.body).expected_revision, 5);
+  app.replyTo(save.url, true, sampleScope({since: "2026-12-01", revision: 6}));
+  await quotaTick();
+  const after = takeQuota(app, "/api/quota-cycles");
+  app.disconnectTo(after.url);
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-scope-dialog").open'), false);
+  assert.match(app.evaluate('$("quota-action-status").textContent'), /已保存额度来源/);
+  assert.equal(app.evaluate('$("quota-read-error").hidden'), false);
+});
+
+test("saving a reset reason survives failed evidence rereads and retries only the read", async () => {
+  const app = page();
+  await loadQuota(app);
+  const details = takeQuota(app, "/api/quota-cycles/cycle-1/details");
+  app.replyTo(details.url, true, {rows: [], next_cursor: null, prev_cursor: null});
+  await quotaTick();
+  app.evaluate('$("quota-open-evidence").emit("click")');
+  const evidenceUrl = "/api/quota-cycles/cycle-1/evidence";
+  app.replyTo(evidenceUrl, true, {cycle: sampleCycle(), quota_revision: 4, events: []});
+  await quotaTick();
+  app.evaluate('$("quota-reason").value = "card"; $("quota-reason").emit("change"); $("quota-reason-form").emit("submit");');
+  const write = takeQuota(app, "/api/quota-cycles/cycle-1/reason");
+  assert.deepEqual(JSON.parse(write.options.body), {kind: "card", expected_revision: 4});
+  app.replyTo(write.url, true, {quota_revision: 5});
+  await quotaTick();
+  app.disconnectTo(evidenceUrl);
+  const catalog = takeQuota(app, "/api/quota-cycles");
+  app.disconnectTo(catalog.url);
+  await quotaTick();
+  assert.match(app.evaluate('$("quota-evidence-status").textContent'), /原因已保存/);
+  assert.equal(app.evaluate('$("quota-reason-save").disabled'), true);
+  app.evaluate('$("quota-evidence-reload").emit("click")');
+  assert.deepEqual(app.pendingUrls(), [evidenceUrl]);
+  app.replyTo(evidenceUrl, true, {cycle: {...sampleCycle("cycle-1", "card"), kind_basis: "user"}, quota_revision: 5, events: []});
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-reason-save").disabled'), true);
+  assert.match(app.evaluate('$("quota-evidence-status").textContent'), /已保存/);
+  assert.equal(app.evaluate("state.analysis.analysis_id"), "old");
+});
+
+test("a selected deep cycle remains visible while refreshed catalog pages reload in order", async () => {
+  const app = page();
+  app.evaluate('page("quota")');
+  let list = takeQuota(app, "/api/quota-cycles");
+  const latest = sampleCycle("new-cycle");
+  const old = sampleCycle("older-cycle");
+  app.replyTo(list.url, true, {...quotaCatalog([latest]), next_cursor: "older"});
+  await quotaTick();
+  let detail = takeQuota(app, "/api/quota-cycles/new-cycle");
+  app.replyTo(detail.url, true, quotaOverview(latest));
+  await quotaTick();
+  let rows = takeQuota(app, "/api/quota-cycles/new-cycle/details");
+  app.replyTo(rows.url, true, {rows: [], prev_cursor: null, next_cursor: null});
+  await quotaTick();
+  app.evaluate('$("quota-older").emit("click")');
+  list = takeQuota(app, "/api/quota-cycles", (params) => params.get("cursor") === "older");
+  app.replyTo(list.url, true, quotaCatalog([old]));
+  await quotaTick();
+  detail = takeQuota(app, "/api/quota-cycles/older-cycle");
+  app.replyTo(detail.url, true, quotaOverview(old));
+  await quotaTick();
+  rows = takeQuota(app, "/api/quota-cycles/older-cycle/details");
+  app.replyTo(rows.url, true, {rows: [], prev_cursor: null, next_cursor: null});
+  await quotaTick();
+
+  app.evaluate("quotaCycles.sourcesChanged()");
+  list = takeQuota(app, "/api/quota-cycles");
+  app.replyTo(list.url, true, {...quotaCatalog([latest]), next_cursor: "older"});
+  await quotaTick();
+  detail = takeQuota(app, "/api/quota-cycles/older-cycle");
+  app.replyTo(detail.url, true, quotaOverview(old));
+  await quotaTick();
+  rows = takeQuota(app, "/api/quota-cycles/older-cycle/details");
+  app.replyTo(rows.url, true, {rows: [], prev_cursor: null, next_cursor: null});
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-cycle").value'), "older-cycle");
+  assert.equal(app.evaluate('$("quota-newer").disabled'), true);
+
+  app.evaluate('$("quota-open-compare").emit("click")');
+  const compare = takeQuota(app, "/api/quota-cycles/compare", (params) => params.get("ids") === "new-cycle,older-cycle");
+  app.replyTo(compare.url, true, {cycles: [latest, old]});
+  await quotaTick();
+  app.evaluate('$("quota-compare-more").emit("click")');
+  list = takeQuota(app, "/api/quota-cycles", (params) => params.get("cursor") === "older");
+  assert.equal(new URL(list.url, "http://localhost").searchParams.get("summary"), "0");
+  const middle = sampleCycle("middle-cycle");
+  app.replyTo(list.url, true, quotaCatalog([middle, old]));
+  await quotaTick();
+  const appended = takeQuota(app, "/api/quota-cycles/compare", (params) => params.get("ids") === "middle-cycle");
+  app.replyTo(appended.url, true, {cycles: [middle]});
+  await quotaTick();
+  assert.deepEqual([...app.evaluate('$("quota-cycle").options.map(option => option.value)')],
+    ["new-cycle", "middle-cycle", "older-cycle"]);
+  assert.equal(app.evaluate('$("quota-cycle").value'), "older-cycle");
+  assert.equal(app.evaluate('$("quota-newer").disabled'), false);
+});
+
+test("a reclassified deep cycle releases the current filter and exact comparison", async () => {
+  const app = page();
+  app.evaluate('$("quota-kind").value = "card"; page("quota");');
+  const latest = sampleCycle("new-card", "card");
+  const old = sampleCycle("older-card", "card");
+  const reload = async (revision) => {
+    const first = takeQuota(app, "/api/quota-cycles",
+      (params) => params.get("kind") === "card" && !params.has("cursor"));
+    app.replyTo(first.url, true, {...quotaCatalog([latest]), revision, next_cursor: "next"});
+    await quotaTick();
+  };
+  const overview = async (cycle) => {
+    const fetched = takeQuota(app, "/api/quota-cycles/" + cycle.id);
+    app.replyLatest(fetched.url, true, quotaOverview(cycle));
+    await quotaTick();
+  };
+
+  await reload("first");
+  await overview(latest);
+  app.evaluate('$("quota-older").emit("click")');
+  const next = takeQuota(app, "/api/quota-cycles", (params) => params.has("cursor"));
+  app.replyTo(next.url, true, {...quotaCatalog([old]), revision: "first"});
+  await quotaTick();
+  await overview(old);
+  assert.equal(app.evaluate('$("quota-cycle").value'), old.id);
+  app.evaluate('quotaCycles.sourcesChanged()');
+  await reload("source-change");
+  app.evaluate('$("quota-open-compare").emit("click")');
+  const stale = {code: "stale_quota_query", message: "周期资料已变化"};
+  let comparison = takeQuota(app, "/api/quota-cycles/compare");
+  assert.equal(new URL(comparison.url, "http://localhost").searchParams.get("ids"), "new-card,older-card");
+  app.replyTo(comparison.url, false, stale);
+  await quotaTick();
+  await reload("refresh");
+  comparison = takeQuota(app, "/api/quota-cycles/compare");
+  app.replyTo(comparison.url, false, stale);
+  await quotaTick();
+
+  await overview({...old, kind: "direct"});
+  await reload("reclassified");
+  comparison = takeQuota(app, "/api/quota-cycles/compare");
+  assert.equal(new URL(comparison.url, "http://localhost").searchParams.get("ids"), "new-card");
+  assert.equal(app.evaluate('$("quota-cycle").value'), latest.id);
+  app.replyTo(comparison.url, true, {cycles: [latest]});
+  await quotaTick();
+  assert.equal(app.evaluate('$("quota-compare-error").hidden'), true);
+  assert.equal(compareCell(app, 0, 4), "2");
 });

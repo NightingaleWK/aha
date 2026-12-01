@@ -10,9 +10,10 @@
 | instance.py / runtime.py / tray_windows.py | 资料运行锁、私有描述符/身份核验、统一退出和 Windows 托盘；Store 不负责生产启动互斥 |
 | domain.py / decimal_sql.py | 允许字段、身份、归一、AppError、精确十进制/大整数聚合 |
 | codex_sessions.py / codex_source_io.py | 有界会话读取、原生用量解析、身份与参考价 |
+| quota_scope.py / quota_capture.py / quota_cycles.py | 主额度范围、独立采集和周期聚合 |
 | source_bindings.py / backup.py | 本机 Codex 来源绑定、一致完整备份及独立目录还原 |
 | session_meta.py | 普通/zstd会话头目录线索，不读取正文 |
-| storage.py / migrations.py | Store 门面、连接、事务、文件、schema 3 至 5 升级至 6 与 SQLite 运行时门禁 |
+| storage.py / migrations.py | Store 门面、连接、事务、文件、schema 3 至 6 升级至 7 与 SQLite 运行时门禁 |
 | sync.py / native_sync.py | 作业、暂存发布、来源证据、历史核对与文件进度原子提交 |
 | ledger.py / projects.py | 当前事实、覆盖/核对、派生可用性/日统计、目录规则与人工归属 |
 | directory_bindings.py | 目录整体保存预览、配置/历史原子确认、同目录整体转移和已确认目录模式 |

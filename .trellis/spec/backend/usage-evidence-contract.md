@@ -32,7 +32,7 @@ Store.create_batch(analysis, claim, idempotency_key, batch_id=None, **kwargs)
 Store.download(batch_id, version) -> tuple[Path, str]
 ```
 
-内部用量投影版本 23 与应用 schema 6 独立。schema 3 至 5 升级前先生成一致完整备份。Windows 默认资料位于 %LOCALAPPDATA%\aha，Linux 为 ${XDG_DATA_HOME:-~/.local/share}/aha。完整备份和来源重绑见 [恢复合同](./recovery-and-device-contract.md)。
+内部用量投影版本 23 与应用 schema 7 独立。schema 3 至 6 升级前先生成一致完整备份。Windows 默认资料位于 %LOCALAPPDATA%\aha，Linux 为 ${XDG_DATA_HOME:-~/.local/share}/aha。完整备份和来源重绑见 [恢复合同](./recovery-and-device-contract.md)。
 
 CLI 为 `python -m aha [--data-dir PATH] [--port 0] [--no-browser] [--no-tray]`；同目录单实例，复用不新增启动同步。runtime.json 含本次 PID/run_id/私有启动地址，不能加入材料或公开记录；持久锁文件退出后保留。详见 [实例与生命周期契约](./runtime-lifecycle-contract.md)。
 

@@ -337,6 +337,68 @@ class Store:
             since=since, plan=plan, on_commit=on_commit,
         )
 
+    def capture_quota(
+        self, source: CodexSource, source_id: str, since_at: int, *,
+        cancel: threading.Event, plan: ScanPlan,
+    ) -> dict[str, Any]:
+        from .quota_capture import capture_quota
+
+        return capture_quota(self, source, source_id, since_at, cancel=cancel, plan=plan)
+
+    def set_quota_scope(self, body: dict[str, Any]) -> dict[str, Any]:
+        from .quota_scope import set_scope
+
+        return set_scope(self, body)
+
+    def list_quota_cycles(
+        self, *, kind: str, cursor: str | None, size: int, include_summary: bool = True,
+    ) -> dict[str, Any]:
+        from .quota_cycles import list_cycles
+        from .quota_scope import read_scope
+
+        with self.read_connection() as connection:
+            result = list_cycles(
+                self, kind=kind, cursor=cursor, size=size,
+                include_summary=include_summary, connection=connection,
+            )
+            result["scope"] = read_scope(self, connection)
+            return result
+
+    def compare_quota_cycles(
+        self, *, kind: str, cycle_ids: list[str], as_of: str, revision: str,
+    ) -> dict[str, Any]:
+        from .quota_cycles import compare_cycles
+
+        return compare_cycles(self, kind=kind, cycle_ids=cycle_ids, as_of=as_of, revision=revision)
+
+    def quota_cycle(self, cycle_id: str, *, project_id: str, model: str) -> dict[str, Any]:
+        from .quota_cycles import read_cycle
+
+        return read_cycle(self, cycle_id, project_id=project_id, model=model)
+
+    def quota_cycle_details(
+        self, cycle_id: str, *, project_id: str, model: str, view: str,
+        cursor: str | None, size: int, revision: str | None, as_of: str | None,
+    ) -> dict[str, Any]:
+        from .quota_cycles import read_details
+
+        return read_details(
+            self, cycle_id, project_id=project_id, model=model, view=view, cursor=cursor,
+            size=size, revision=revision, as_of=as_of,
+        )
+
+    def quota_cycle_evidence(self, cycle_id: str) -> dict[str, Any]:
+        from .quota_cycles import read_evidence
+
+        return read_evidence(self, cycle_id)
+
+    def set_quota_cycle_reason(
+        self, cycle_id: str, kind: str | None, *, expected_revision: int
+    ) -> dict[str, Any]:
+        from .quota_cycles import set_reason
+
+        return set_reason(self, cycle_id, kind, expected_revision=expected_revision)
+
     def refresh_metadata(self, roots: list[Path]) -> dict[str, Any]:
         from .sync import refresh_metadata
 

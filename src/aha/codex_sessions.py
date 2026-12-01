@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from time import monotonic
 from typing import Any, Literal
 
@@ -32,7 +32,7 @@ from .codex_source_io import (
 from .codex_source_io import (
     list_distributions as list_distributions,
 )
-from .domain import AppError, Row, content_hash, decimal_text
+from .domain import AppError, Row, content_hash, decimal_text, record_key
 from .projects import canonical_path
 from .session_meta import MAX_WINDOW_BYTES, _header_identity, _HeaderError
 
@@ -66,6 +66,10 @@ _COUNTERS = (
     "input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
     "reasoning_output_tokens", "total_tokens",
 )
+_WEEK_MINUTES = 7 * 24 * 60
+_QUOTA_STRUCTURE_ISSUES = frozenset({
+    "invalid_header", "invalid_line", "invalid_usage_time", "line_limit",
+})
 
 # Prices are USD per million tokens for the published Standard API schedule.
 # Only exact published model IDs are priced. A cache-write TTL is required to
@@ -98,6 +102,29 @@ class NativeUsage:
     price: dict[str, Any] | None
     evidence: dict[str, Any] = field(default_factory=dict)
     relative_path: str = ""
+
+
+@dataclass(frozen=True)
+class NativeQuotaObservation:
+    id: str
+    observed_at_us: int
+    resets_at: int
+    used_bp: int
+    plan_type: str | None
+
+
+@dataclass(frozen=True)
+class NativeQuotaLink:
+    observation_id: str
+    record_key: str
+
+
+@dataclass(frozen=True)
+class NativeQuotaExclusion:
+    record_key: str
+
+
+type NativeQuota = NativeQuotaObservation | NativeQuotaLink | NativeQuotaExclusion
 
 
 class _ScanLimit(Exception):
@@ -240,6 +267,128 @@ def _snapshot_id(thread: str, turn: str | None, total: Tokens, usage: Tokens) ->
     return content_hash(["codex-snapshot-pair-v1", thread, turn, total, usage])
 
 
+def _native_identity(event_id: str) -> Row:
+    return {"app_type": "codex", "provider_id": "_codex_session",
+            "request_id": event_id, "data_source": "codex_native"}
+
+
+@dataclass(frozen=True)
+class _QuotaPrior:
+    kind: Literal["response", "snapshot"]
+    timestamp: str
+    record_key: str
+    snapshot_id: str | None
+    observation_id: str | None
+    excluded: bool = False
+
+    @classmethod
+    def load(cls, raw: object) -> _QuotaPrior | None:
+        if not isinstance(raw, dict):
+            return None
+        kind = raw.get("kind")
+        stamp = _timestamp(raw.get("timestamp"))
+        key = _identifier(raw.get("record_key"))
+        if kind not in ("response", "snapshot") or stamp is None or key is None:
+            return None
+        return cls(
+            kind, stamp[1], key, _identifier(raw.get("snapshot_id")),
+            _identifier(raw.get("observation_id")), raw.get("excluded") is True,
+        )
+
+
+@dataclass
+class _QuotaScan:
+    since_at: int
+    prior: _QuotaPrior | None
+    current: str | None = None
+    excluded: bool = False
+    events: list[NativeQuota] = field(default_factory=list)
+    issues: Counter[str] = field(default_factory=Counter)
+
+    def observe(
+        self, raw: object, stamp: tuple[int, str], thread: str | None, turn: str | None,
+    ) -> None:
+        if raw is None or stamp[0] < self.since_at:
+            return
+        if not isinstance(raw, dict):
+            self.issues["quota_invalid_snapshot"] += 1
+            return
+        bucket = raw.get("limit_id")
+        if bucket != "codex":
+            self.excluded = _identifier(bucket) is not None
+            if not self.excluded:
+                self.issues["quota_unknown_bucket"] += 1
+            return
+        plan = raw.get("plan_type")
+        if plan not in ("prolite", None):
+            self.excluded = _identifier(plan) is not None
+            self.issues["quota_unsupported_plan"] += 1
+            return
+        weekly = [
+            window for slot in ("primary", "secondary")
+            if isinstance(window := raw.get(slot), dict)
+            and type(window.get("window_minutes")) is int
+            and window["window_minutes"] == _WEEK_MINUTES
+        ]
+        if len(weekly) != 1:
+            self.issues["quota_week_missing" if not weekly else "quota_ambiguous_week"] += 1
+            return
+        resets_at = weekly[0].get("resets_at")
+        used_percent = weekly[0].get("used_percent")
+        if (
+            type(resets_at) is not int or not 0 < resets_at <= _MAX_TIMESTAMP
+            or isinstance(used_percent, bool) or not isinstance(used_percent, (int, float))
+            or not 0 <= used_percent <= 100
+        ):
+            self.issues["quota_invalid_snapshot"] += 1
+            return
+        if thread is None:
+            self.issues["quota_metadata_missing"] += 1
+            return
+        used_bp = int((Decimal(str(used_percent)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+        observed_at_us = stamp[0] * 1_000_000 + datetime.fromisoformat(stamp[1]).microsecond
+        self.current = content_hash([
+            "codex-quota-v1", thread, turn, observed_at_us, resets_at, used_bp, plan,
+        ])
+        self.events.append(NativeQuotaObservation(
+            self.current, observed_at_us, resets_at, used_bp, plan,
+        ))
+
+    def link(self, key: str, observation_id: str | None, excluded: bool) -> None:
+        if observation_id is not None:
+            self.events.append(NativeQuotaLink(observation_id, key))
+        elif excluded:
+            self.events.append(NativeQuotaExclusion(key))
+
+    def usage(
+        self, event_id: str, stamp: tuple[int, str], pair: str | None,
+        *, response: bool, trusted: bool,
+    ) -> None:
+        prior, self.prior = self.prior, None
+        if stamp[0] < self.since_at:
+            return
+        key = record_key(_native_identity(event_id))
+        if response:
+            if (
+                prior is not None and prior.kind == "snapshot"
+                and pair is not None and prior.snapshot_id == pair and prior.timestamp <= stamp[1]
+            ):
+                self.link(key, prior.observation_id, prior.excluded)
+            self.prior = _QuotaPrior("response", stamp[1], key, pair, None)
+        elif self.current is not None or self.excluded:
+            if trusted:
+                self.link(key, self.current, self.excluded)
+            self.prior = _QuotaPrior("snapshot", stamp[1], key, pair, self.current, self.excluded)
+
+    def paired_response(self, timestamp: str, receipt_at: str | None) -> None:
+        prior, self.prior = self.prior, None
+        if (
+            prior is not None and prior.kind == "response"
+            and prior.timestamp == receipt_at and prior.timestamp <= timestamp
+        ):
+            self.link(prior.record_key, self.current, self.excluded)
+
+
 @dataclass
 class _Parser:
     relative_path: str
@@ -262,6 +411,7 @@ class _Parser:
     reset_allowed: bool = False
     replaying: bool = False
     issues: Counter[str] = field(default_factory=Counter)
+    quota: _QuotaScan | None = None
 
     @classmethod
     def create(cls, relative_path: str, raw: Any = None) -> _Parser:
@@ -332,18 +482,24 @@ class _Parser:
         response: str | None,
         model: str | None,
         pending_reason: str | None = None,
-    ) -> NativeUsage:
+    ) -> NativeUsage | None:
         assert self.thread is not None
+        if self.quota is not None:
+            self.quota.usage(
+                event_id, stamp, pair,
+                response=response is not None, trusted=pending_reason is None,
+            )
+            return None
         current_model = self.model if self.turn == turn else None
         selected = model or current_model or _UNKNOWN_MODEL
         basis, price, costs = _rate_rows(selected, usage)
         prompt, cached, written, _, reasoning, total = usage
         row = {
-            "app_type": "codex", "provider_id": "_codex_session", "request_id": event_id,
+            **_native_identity(event_id),
             "model": selected, "request_model": current_model, "session_id": self.thread,
             "input_tokens": prompt, "cache_read_tokens": cached, "cache_creation_tokens": written,
             "output_tokens": total - prompt, "input_token_semantics": 1,
-            "created_at": stamp[0], "data_source": "codex_native",
+            "created_at": stamp[0],
             "pricing_model": price["model_id"] if price else None,
             **costs,
         }
@@ -472,18 +628,27 @@ class _Parser:
             self.total = None
             self.observed_usage = True
             self.reset_allowed = False
+            if self.quota is not None:
+                self.quota.prior = None
 
     def read_line(self, raw: bytes) -> NativeUsage | None:
         self.paired_snapshot = None
+        if self.quota is not None:
+            self.quota.current = None
+            self.quota.excluded = False
         try:
             value = json.loads(raw)
         except (ValueError, RecursionError):
             self.issues["invalid_line"] += 1
             self.total = None
             self.observed_usage = True
+            if self.quota is not None:
+                self.quota.prior = None
             return None
         if not isinstance(value, dict) or not isinstance(value.get("payload"), dict):
             self.issues["invalid_line"] += 1
+            if self.quota is not None:
+                self.quota.prior = None
             return None
         payload = value["payload"]
         kind = value.get("type")
@@ -508,22 +673,33 @@ class _Parser:
             if turn is not None and turn != self.turn:
                 self.turn, self.model, self.turn_cwd = turn, None, None
             return None
-        snapshot = (
-            payload.get("info") if kind == "event_msg" and payload.get("type") == "token_count"
-            else None
-        )
-        if kind != "token_usage_record" and not isinstance(snapshot, dict):
+        is_snapshot = kind == "event_msg" and payload.get("type") == "token_count"
+        snapshot = payload.get("info") if is_snapshot else None
+        limits = payload.get("rate_limits") if is_snapshot and self.quota is not None else None
+        if kind != "token_usage_record" and not isinstance(snapshot, dict) and limits is None:
             return None
         stamp = _timestamp(value.get("timestamp"))
         if stamp is None:
             self.issues["invalid_usage_time"] += 1
+            if self.quota is not None:
+                self.quota.prior = None
             return None
         if self.forked and self.born is not None and stamp[1] < self.born:
             return None
         if kind == "token_usage_record":
-            return self._response(payload, stamp)
-        assert isinstance(snapshot, dict)
-        return self._snapshot(snapshot, stamp)
+            prior = self.quota.prior if self.quota is not None else None
+            event = self._response(payload, stamp)
+            if self.quota is not None and self.quota.prior is prior:
+                self.quota.prior = None
+            return event
+        if self.quota is not None:
+            self.quota.observe(limits, stamp, self.thread, self.turn)
+        if not isinstance(snapshot, dict):
+            return None
+        event = self._snapshot(snapshot, stamp)
+        if self.quota is not None and self.paired_snapshot is not None:
+            self.quota.paired_response(stamp[1], self.receipt_at)
+        return event
 
 
 @dataclass
@@ -725,7 +901,8 @@ def _scan_file(
     *,
     frozen: bool,
     on_read: Callable[[int], None] | None,
-) -> tuple[list[NativeUsage], dict[str, Any], bool]:
+    quota_since_at: int | None,
+) -> tuple[list[NativeUsage], list[NativeQuota], dict[str, Any], bool]:
     fact = file.stamp()
     if fact.identity != listed.identity:
         raise _CompareFailed
@@ -747,7 +924,13 @@ def _scan_file(
         offset = _saved_offset(saved, file, extent, budget)
     start_offset = offset
     notice_at = offset + READ_BYTES
-    parser = _Parser.create(fact.path, saved.get("state") if offset else None)
+    raw_state = saved.get("state") if offset else None
+    parser = _Parser.create(fact.path, raw_state)
+    quota = None
+    if quota_since_at is not None:
+        prior = raw_state.get("quota_prior") if isinstance(raw_state, dict) else None
+        quota = _QuotaScan(quota_since_at, _QuotaPrior.load(prior))
+        parser.quota = quota
     previous_issues = saved.get("durable_issues", {}) if offset else {}
     first = saved.get("first_at") if offset else None
     latest = saved.get("last_at") if offset else None
@@ -796,7 +979,7 @@ def _scan_file(
                 if reason := prior.evidence.get("pending_reason"):
                     parser.issues[reason] -= 1
             events.append(event)
-        if len(events) >= limit:
+        if (len(events) if quota is None else len(quota.events)) >= limit:
             cap_reached = True
             if compressed:
                 # Finish validating all compression frames before offering a
@@ -815,10 +998,23 @@ def _scan_file(
     issues = Counter({
         key: value for key, value in previous_issues.items() if type(value) is int and value > 0
     })
-    issues.update(parser.issues)
-    for event in events:
-        if "pending_reason" not in event.evidence:
-            first, latest = _merge_time(first, latest, event.row["created_at"])
+    state = parser.saved()
+    if quota is None:
+        issues.update(parser.issues)
+        for event in events:
+            if "pending_reason" not in event.evidence:
+                first, latest = _merge_time(first, latest, event.row["created_at"])
+    else:
+        issues.update({key: count for key, count in parser.issues.items()
+                       if key in _QUOTA_STRUCTURE_ISSUES})
+        issues.update(quota.issues)
+        for observation in quota.events:
+            if isinstance(observation, NativeQuotaObservation):
+                first, latest = _merge_time(first, latest, observation.observed_at_us // 1_000_000)
+        for field_name in ("cwd", "turn_cwd", "parent", "model"):
+            state.pop(field_name, None)
+        if quota.prior is not None:
+            state["quota_prior"] = vars(quota.prior)
     transient: Counter[str] = Counter()
     if lines.size and finished:
         transient["incomplete_tail"] += 1
@@ -833,13 +1029,13 @@ def _scan_file(
         or _anchor(file, min(end, ANCHOR_BYTES), budget) != initial_anchor
     ):
         raise _CompareFailed
-    return events, {
+    return events, quota.events if quota is not None else [], {
         "version": CURSOR_VERSION,
         "signature": extent.signature,
         "offset": offset,
         "discarding": next_discarding,
         "anchor": _anchor(file, fact.size if compressed else offset, budget),
-        "state": parser.saved(),
+        "state": state,
         "finished": finished, "first_at": first, "last_at": latest,
         "durable_issues": dict(issues), "issues": dict(issues + transient),
     }, offset > start_offset
@@ -1027,13 +1223,17 @@ def _scan_planned(
 def scan_source(
     source: CodexSource,
     load_cursor: Callable[[str], dict[str, Any] | None],
-    on_event: Callable[[NativeUsage], None],
+    on_event: Callable[[NativeUsage], None] | None,
     on_cursor: Callable[[str, dict[str, Any]], None],
     *,
     cancel: threading.Event | None = None,
     plan: ScanPlan | None = None,
+    on_quota: Callable[[NativeQuota], None] | None = None,
+    quota_since_at: int = 0,
 ) -> dict[str, Any]:
-    """Offer validated segments and resume state for a single source transaction."""
+    """Offer validated segments and resume state to the selected source projection."""
+    if (on_event is None) == (on_quota is None):
+        raise ValueError("Select one native scan projection.")
     budget = _Budget(cancel, monotonic() + SCAN_SECONDS)
     issues: Counter[str] = Counter()
     first = latest = None
@@ -1059,23 +1259,29 @@ def scan_source(
                 return saved, False
             try:
                 opened = files.open(listed.path)
-                events, cursor, advanced = _scan_file(
+                events, quota_events, cursor, advanced = _scan_file(
                     opened, listed, saved, budget, frozen=plan is not None, on_read=on_read,
+                    quota_since_at=quota_since_at if on_quota is not None else None,
                 )
             except OSError as exc:
                 raise _CompareFailed from exc
             except _BadArchive as exc:
-                events, advanced = [], False
+                events, quota_events, advanced = [], [], False
                 cursor = {
                     "version": CURSOR_VERSION, "signature": listed.signature,
                     "finished": True, "issues": {str(exc): 1},
                 }
             files.close_file()
-            for event in events:
-                _cancelled(cancel)
-                on_event(event)
+            if on_event is not None:
+                for event in events:
+                    _cancelled(cancel)
+                    on_event(event)
+            if on_quota is not None:
+                for quota_event in quota_events:
+                    _cancelled(cancel)
+                    on_quota(quota_event)
             on_cursor(listed.path, cursor)
-            budget.events += len(events)
+            budget.events += len(events) + len(quota_events)
             return cursor, advanced
 
         if plan is not None:

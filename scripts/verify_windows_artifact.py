@@ -485,8 +485,10 @@ def verify(
             require(client.json("GET", "/api/status")["version"] == version,
                     "Runtime version does not match the source.")
             if iteration == 0:
-                for name in ("index.html", "app.js", "form-controls.js", "time-range-picker.js",
-                             "style.css", "mark.svg"):
+                for name in (
+                    "index.html", "app.js", "form-controls.js", "time-range-picker.js",
+                    "quota-cycles.js", "style.css", "mark.svg",
+                ):
                     route = "/" if name == "index.html" else "/" + name
                     require(client.request("GET", route)[2]
                             == (source_root / "src" / "aha" / "web" / name).read_bytes(),

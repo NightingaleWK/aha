@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/form-controls.js" defer></script>
   <script src="/time-range-picker.js" defer></script>
+  <script src="/quota-cycles.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -17,6 +18,7 @@
     <a class="brand" href="/" aria-label="aha 首页"><img src="/mark.svg" alt="" width="36" height="36"><span>aha</span></a>
     <nav aria-label="主导航">
       <button type="button" class="nav-item active" data-page="usage" aria-label="用量与费用" aria-current="page"><span class="nav-icon" data-icon="trend" aria-hidden="true"></span><span class="nav-text">用量与费用</span><span class="nav-short" aria-hidden="true">用量</span></button>
+      <button type="button" class="nav-item" data-page="quota" aria-label="周期统计"><span class="nav-icon" data-icon="cycle" aria-hidden="true"></span><span class="nav-text">周期统计</span><span class="nav-short" aria-hidden="true">周期</span></button>
       <button type="button" class="nav-item" data-page="projects" aria-label="项目管理"><span class="nav-icon" data-icon="folder" aria-hidden="true"></span><span class="nav-text">项目管理</span><span class="nav-short" aria-hidden="true">项目</span><span id="project-nav-count" class="nav-count">0</span></button>
       <button type="button" class="nav-item" data-page="batches" aria-label="报销记录"><span class="nav-icon" data-icon="file" aria-hidden="true"></span><span class="nav-text">报销记录</span><span class="nav-short" aria-hidden="true">报销</span><span id="batch-nav-count" class="nav-count">0</span></button>
     </nav>
@@ -140,6 +142,112 @@
         </details>
         <p class="page-footnote"><a href="/licenses" target="_blank" rel="noopener">开源说明</a></p>
       </section>
+      <section id="page-quota" class="page" hidden>
+        <header class="page-heading">
+          <div><h1 id="quota-heading" tabindex="-1">周期统计</h1><p>Codex 主周额度 · 北京时间</p></div>
+          <div class="page-heading-actions">
+            <button id="quota-open-compare" type="button" class="button" aria-haspopup="dialog" disabled><span class="nav-icon" data-icon="trend" aria-hidden="true"></span>周期对比</button>
+            <button id="quota-open-scope" type="button" class="button" aria-haspopup="dialog" disabled>额度来源</button>
+            <button id="quota-sync" type="button" class="button primary" data-sync-control disabled>同步资料</button>
+            <button id="quota-cancel-sync" type="button" class="button" data-sync-control hidden>停止同步</button>
+          </div>
+        </header>
+        <p id="quota-action-status" class="history-note quota-message" role="status" hidden></p>
+        <div id="quota-read-error" class="history-note quota-error" hidden><p id="quota-error-message" role="alert"></p><button id="quota-retry" type="button" class="button small">重新读取</button></div>
+        <section id="quota-binding-note" class="history-note quota-message" hidden>
+          <p id="quota-binding-text">确认属于同一 Codex 账号的来源后，可以读取周额度快照。</p>
+        </section>
+        <details id="quota-source-status" class="panel quota-source-status" hidden>
+          <summary><span id="quota-source-title" role="status"></span></summary>
+          <div id="quota-source-cards" class="source-endpoints"></div>
+        </details>
+        <div id="quota-catalog" class="quota-stack" hidden>
+          <section id="quota-filter-panel" class="panel filter-panel quota-filters" aria-label="周期筛选">
+            <label class="field">开启方式<select id="quota-kind">
+              <option value="all">全部类型</option><option value="natural">自然到期</option><option value="card">重置卡</option>
+              <option value="direct">OpenAI 直接重置</option><option value="unknown">原因待确认</option>
+            </select></label>
+            <label class="field">额度周期<select id="quota-cycle" data-searchable="true"></select></label>
+            <div class="quota-cycle-actions">
+              <button id="quota-older" type="button" class="button" aria-label="查看较早周期">‹ 较早</button>
+              <button id="quota-newer" type="button" class="button" aria-label="查看较近周期">较近 ›</button>
+              <button id="quota-current" type="button" class="button">回到当前</button>
+            </div>
+          </section>
+          <div id="quota-empty" class="panel empty-state" role="status" hidden><h2 id="quota-empty-title"></h2><p id="quota-empty-copy"></p></div>
+          <div id="quota-view" class="quota-stack" hidden>
+            <div class="quota-overview">
+              <section class="panel quota-remaining-panel" aria-labelledby="quota-remaining-title">
+                <header class="quota-panel-line"><h2 id="quota-remaining-title">周额度剩余</h2><span class="field-help">账户快照</span></header>
+                <strong id="quota-balance" class="quota-balance">—</strong>
+                <meter id="quota-meter" class="quota-meter" min="0" max="100" value="0" aria-label="剩余周额度" hidden></meter>
+                <div class="quota-meta"><strong id="quota-used"></strong><span id="quota-observed" class="field-help"></span></div>
+              </section>
+              <section class="panel quota-facts-panel" aria-labelledby="quota-facts-heading">
+                <header class="quota-panel-line">
+                  <div class="quota-badges"><h2 id="quota-facts-heading">额度周期</h2><span class="tag quota-kind-tag" id="quota-kind-badge" hidden></span><span class="quota-status-tag" id="quota-cycle-status"></span></div>
+                  <button id="quota-open-evidence" type="button" class="text-button" aria-haspopup="dialog">查看重置依据</button>
+                </header>
+                <dl class="quota-facts">
+                  <div><dt>实际开始</dt><dd id="quota-period-start">—</dd></div>
+                  <div><dt id="quota-end-label">实际结束</dt><dd id="quota-period-end">—</dd></div>
+                  <div><dt id="quota-scheduled-label">预计重置</dt><dd id="quota-scheduled">—</dd></div>
+                </dl>
+                <div id="quota-period-rail" class="quota-period-rail" aria-hidden="true" hidden><span></span></div>
+                <p id="quota-coverage" class="field-help"></p>
+              </section>
+            </div>
+            <div class="quota-charts">
+              <section class="panel quota-chart-panel" aria-labelledby="quota-trend-heading">
+                <header class="quota-panel-line">
+                  <div><h2 id="quota-trend-heading">用量走势</h2><p id="quota-trend-scope" class="field-help"></p></div>
+                  <div id="quota-metrics" class="tabs quota-segments" role="group" aria-label="走势指标">
+                    <button type="button" class="tab active" data-quota-metric="quota" aria-pressed="true">周额度</button>
+                    <button type="button" class="tab" data-quota-metric="tokens" aria-pressed="false">Token</button>
+                    <button type="button" class="tab" data-quota-metric="requests" aria-pressed="false">请求数</button>
+                  </div>
+                </header>
+                <div class="quota-plot">
+                  <canvas id="quota-trend" tabindex="0" aria-label="用量走势" aria-describedby="quota-chart-keys" hidden></canvas>
+                  <span id="quota-trend-tip" class="quota-trend-tip" aria-hidden="true" hidden></span>
+                  <p id="quota-trend-empty" class="quota-chart-empty" hidden></p>
+                </div>
+                <p id="quota-chart-keys" class="sr-only">按左右方向键查看数据点，按 Home 或 End 查看首个或末个数据点。</p>
+                <p id="quota-chart-caption" class="field-help" aria-live="polite"></p>
+              </section>
+              <section class="panel quota-chart-panel" aria-labelledby="quota-project-heading">
+                <header><h2 id="quota-project-heading">项目分布</h2><p id="quota-project-scope" class="field-help">本周期已归属 Token</p></header>
+                <div id="quota-project-ranking" class="quota-ranking" aria-label="按项目筛选明细"></div>
+              </section>
+            </div>
+            <section id="quota-details" class="panel" aria-labelledby="quota-details-heading">
+              <header class="panel-heading quota-details-heading">
+                <div><h2 id="quota-details-heading" tabindex="-1">用量明细</h2><p id="quota-summary" aria-live="polite"></p></div>
+                <div class="quota-detail-controls">
+                  <div id="quota-detail-views" class="tabs" role="group" aria-label="明细范围">
+                    <button type="button" class="tab active" data-quota-view="matched" aria-pressed="true">已归属 <span id="quota-matched-count"></span></button>
+                    <button type="button" class="tab" data-quota-view="pending" aria-pressed="false">待核对 <span id="quota-pending-count"></span></button>
+                  </div>
+                  <div class="quota-detail-filters">
+                    <label class="field"><span class="sr-only">项目</span><select id="quota-project" data-searchable="true"><option value="all">全部项目</option></select></label>
+                    <label class="field"><span class="sr-only">模型</span><select id="quota-model"><option value="all">全部模型</option></select></label>
+                  </div>
+                </div>
+              </header>
+              <p id="quota-pending-note" class="quota-pending-note" hidden>这里列出周期归属仍待核对的用量。候选明细暂不计入确定合计。</p>
+              <p id="quota-details-feedback" class="quota-details-feedback field-help" role="status"></p>
+              <div id="quota-details-error" class="quota-details-error" hidden><p id="quota-details-error-text" role="alert"></p><button id="quota-details-retry" class="button small" type="button">重试</button></div>
+              <div id="quota-rows" class="table-wrap" tabindex="0" role="region" aria-label="周期逐笔用量表"></div>
+              <div id="quota-pagination" class="pagination" hidden><span id="quota-page-label"></span><div>
+                <button id="quota-prev-page" type="button" class="button small">上一页</button>
+                <button id="quota-next-page" type="button" class="button small">下一页</button>
+              </div></div>
+            </section>
+            <p class="field-help">账户额度来自 Codex 快照。项目、Token 和请求数按已归属的本机明细统计。</p>
+          </div>
+        </div>
+        <p id="quota-loading" class="field-help" role="status" hidden>正在读取周期统计…</p>
+      </section>
       <section id="page-projects" class="page" hidden>
         <header class="page-heading"><h1 tabindex="-1">项目管理</h1><div class="page-heading-actions"><button id="refresh-associations" class="button">刷新项目费用</button><button id="new-project" class="button primary">新建项目</button></div></header>
         <div id="association-overview" class="association-overview" aria-label="全历史归属进度" hidden></div>
@@ -187,6 +295,55 @@
       </section>
     </main>
   </div>
+  <dialog id="quota-scope-dialog" class="dialog" aria-labelledby="quota-scope-heading">
+    <header class="dialog-heading"><h2 id="quota-scope-heading">确认额度来源</h2><button type="button" class="icon-button" data-close="quota-scope-dialog" aria-label="关闭">×</button></header>
+    <p class="dialog-intro">勾选属于同一 Codex 账号的用量来源。</p>
+    <p id="quota-scope-feedback" role="status" class="field-help" hidden></p>
+    <p id="quota-scope-error" role="alert" class="sync-error" hidden></p>
+    <form id="quota-scope-form">
+      <div id="quota-scope-sources" class="quota-scope-choices"></div>
+      <label class="field">周期统计起始日<input id="quota-scope-since" type="date" max="9999-12-31" aria-describedby="quota-scope-help"></label>
+      <p id="quota-scope-help" class="field-help">留空读取各来源已确认的历史范围。若曾换过账号，请选可确认属于该账号的起始日（北京时间，含当天）。</p>
+      <div class="dialog-actions">
+        <button id="quota-scope-reload" type="button" class="button" hidden>重新读取设置</button>
+        <button id="quota-scope-save" type="submit" class="button primary">保存额度来源</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="quota-compare-dialog" class="dialog wide-dialog" aria-labelledby="quota-compare-heading">
+    <header class="dialog-heading"><h2 id="quota-compare-heading">周期对比</h2><button type="button" class="icon-button" data-close="quota-compare-dialog" aria-label="关闭">×</button></header>
+    <p id="quota-compare-scope" class="field-help"></p>
+    <p id="quota-compare-status" class="field-help" role="status" hidden></p>
+    <p id="quota-compare-error" role="alert" class="sync-error" hidden></p>
+    <div id="quota-compare-rows" class="table-wrap" tabindex="0" role="region" aria-label="周期对比表"></div>
+    <div class="dialog-actions">
+      <button id="quota-compare-retry" type="button" class="button" hidden>重试读取</button>
+      <button id="quota-compare-more" type="button" class="button" hidden>显示更多周期</button>
+    </div>
+  </dialog>
+  <dialog id="quota-evidence-dialog" class="dialog claim-drawer quota-drawer" aria-labelledby="quota-evidence-heading">
+    <form id="quota-reason-form">
+      <header class="dialog-heading"><h2 id="quota-evidence-heading">重置依据</h2><button type="button" class="icon-button" data-close="quota-evidence-dialog" aria-label="关闭">×</button></header>
+      <div class="claim-drawer-body">
+        <p id="quota-evidence-period" class="quota-drawer-summary"></p>
+        <p id="quota-evidence-status" class="field-help" role="status"></p>
+        <p id="quota-evidence-error" role="alert" class="sync-error" hidden></p>
+        <button id="quota-evidence-reload" type="button" class="button small" hidden>重新读取依据</button>
+        <ol id="quota-evidence-events" class="quota-evidence-list"></ol>
+        <div id="quota-reason-editor" hidden>
+          <label class="field">补记开启原因<select id="quota-reason">
+            <option value="">沿用系统判断</option><option value="natural">自然到期</option><option value="card">重置卡</option><option value="direct">OpenAI 直接重置</option>
+          </select></label>
+          <p id="quota-reason-help" class="field-help">核对账号的重置记录后，可补记原因。保存后，原因会用于周期筛选。</p>
+        </div>
+      </div>
+      <footer id="quota-reason-actions" class="claim-drawer-footer" hidden><div class="dialog-actions"><button id="quota-reason-save" type="submit" class="button primary" disabled>保存原因</button></div></footer>
+    </form>
+  </dialog>
+  <dialog id="quota-record-dialog" class="dialog claim-drawer quota-drawer" aria-labelledby="quota-record-heading">
+    <header class="dialog-heading"><h2 id="quota-record-heading">请求明细</h2><button type="button" class="icon-button" data-close="quota-record-dialog" aria-label="关闭">×</button></header>
+    <div id="quota-record-content" class="claim-drawer-body"></div>
+  </dialog>
   <dialog id="claim-dialog" class="dialog claim-drawer" aria-labelledby="claim-heading">
     <form id="claim-form" novalidate>
       <header class="dialog-heading"><h2 id="claim-heading">生成报销材料</h2><button type="button" class="icon-button" data-close="claim-dialog" aria-label="关闭">×</button></header>

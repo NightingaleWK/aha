@@ -544,7 +544,10 @@ def _interrupt_restored_runs(path: Path, budget: _Budget) -> int:
         has_cursors = current_schema >= 5 and connection.execute(
             "SELECT 1 FROM codex_file_progress LIMIT 1"
         ).fetchone() is not None
-        if not has_cursors and not connection.execute(
+        has_quota_cursors = current_schema >= 7 and connection.execute(
+            "SELECT 1 FROM codex_quota_file_progress LIMIT 1"
+        ).fetchone() is not None
+        if not (has_cursors or has_quota_cursors) and not connection.execute(
             "SELECT 1 FROM sync_runs WHERE state='running' UNION ALL "
             "SELECT 1 FROM sync_stage UNION ALL SELECT 1 FROM sync_pricing LIMIT 1"
         ).fetchone():
@@ -564,6 +567,8 @@ def _interrupt_restored_runs(path: Path, budget: _Budget) -> int:
             connection.execute("DELETE FROM sync_pricing")
             if has_cursors:
                 connection.execute("DELETE FROM codex_file_progress")
+            if has_quota_cursors:
+                connection.execute("DELETE FROM codex_quota_file_progress")
             budget.check()
             connection.execute("COMMIT")
             return interrupted

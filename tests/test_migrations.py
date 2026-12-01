@@ -21,7 +21,23 @@ from aha.migrations import SCHEMA_VERSION, initialize_query_indexes, sqlite_wal_
 from aha.storage import Store
 
 
+def downgrade_to_schema_six(connection: sqlite3.Connection) -> None:
+    connection.execute("DROP TABLE codex_quota_reason_events")
+    connection.execute("DROP TABLE codex_quota_cycle_samples")
+    connection.execute("DROP TABLE codex_quota_cycles")
+    connection.execute("DROP TABLE codex_quota_record_exclusions")
+    connection.execute("DROP TABLE codex_quota_record_links")
+    connection.execute("DROP TABLE codex_quota_observation_sources")
+    connection.execute("DROP TABLE codex_quota_observations")
+    connection.execute("DROP TABLE codex_quota_file_progress")
+    connection.execute("DROP TABLE codex_quota_sources")
+    connection.execute("DROP INDEX quota_alias_target")
+    connection.execute("DELETE FROM settings WHERE key='quota_revision'")
+    connection.execute("PRAGMA user_version=6")
+
+
 def _downgrade_to_schema_five(connection: sqlite3.Connection) -> None:
+    downgrade_to_schema_six(connection)
     connection.execute("DROP TRIGGER usage_records_detail_insert")
     connection.execute("DROP TRIGGER usage_records_detail_update")
     connection.execute("DROP INDEX usage_claim_archived_day")
@@ -158,7 +174,9 @@ class FreshSchemaTests(unittest.TestCase):
                 migrations.validate_structure(db, 5)
             archive, = (root / "backups").glob("*.aha-backup")
             restored = base / "restored"
-            self.assertEqual(backup.restore_backup(archive, restored)["store_schema_version"], 6)
+            self.assertEqual(
+                backup.restore_backup(archive, restored)["store_schema_version"], SCHEMA_VERSION
+            )
 
             for target in (root, restored):
                 with self.subTest(target=target.name):

@@ -2,7 +2,7 @@
 
 ## 所有权与连接
 
-本地应用使用 schema 6。内部历史投影格式为 23。schema 3 至 5 在迁移前生成完整回退备份，schema 1 和 2 通过试用资料重建流程保全。运行时 SQLite 必须通过 `sqlite_wal_safe`。 [Store](../../../src/aha/storage.py) · [迁移](../../../src/aha/migrations.py)
+本地应用使用 schema 7。内部历史投影格式为 23。schema 3 至 6 在迁移前生成完整回退备份，schema 1 和 2 通过试用资料重建流程保全。运行时 SQLite 必须通过 `sqlite_wal_safe`。 [Store](../../../src/aha/storage.py) · [迁移](../../../src/aha/migrations.py)
 
 连接统一开启 foreign keys、trusted schema 保护并注册精确聚合。正常运行采用 WAL，Store 管理同进程写者，跨进程依靠 SQLite 事务和约束。读连接只读，使用独立快照。
 

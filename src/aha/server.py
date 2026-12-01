@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import __version__, backup, codex_sessions, source_bindings, time_ranges
+from . import __version__, backup, codex_sessions, quota_scope, source_bindings, time_ranges
 from .domain import AppError, content_hash, parse_date
 from .instance import PROTOCOL_VERSION, profile_id
 from .storage import Store
@@ -40,6 +40,7 @@ ASSETS = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/form-controls.js": ("form-controls.js", "text/javascript; charset=utf-8"),
     "/time-range-picker.js": ("time-range-picker.js", "text/javascript; charset=utf-8"),
+    "/quota-cycles.js": ("quota-cycles.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/mark.svg": ("mark.svg", "image/svg+xml"),
 }
@@ -92,6 +93,31 @@ def _retry_key(body: dict[str, Any]) -> str:
     if len(key) < 16:
         raise AppError("idempotency_required", "操作信息不完整，请刷新后重试。")
     return key
+
+
+def _quota_parameters(
+    query: dict[str, list[str]], allowed: set[str]
+) -> dict[str, str]:
+    if set(query) - allowed or any(
+        len(values) != 1 or len(values[0]) > 4096 or "\x00" in values[0]
+        for values in query.values()
+    ):
+        raise AppError("invalid_quota_filter", "周期筛选格式不正确，请重新选择。")
+    return {key: values[0] for key, values in query.items()}
+
+
+def _quota_page_size(fields: dict[str, str]) -> int:
+    try:
+        size = int(fields.get("size", "50"))
+    except ValueError:
+        raise AppError("invalid_page", "分页参数不正确。") from None
+    if not 1 <= size <= 100:
+        raise AppError("invalid_page", "每页可查看 1 至 100 条记录。")
+    return size
+
+
+def _quota_since_day(since_at: int) -> str | None:
+    return time_ranges.at_epoch(since_at).date().isoformat() if since_at else None
 
 
 CODEX_SOURCE_KINDS = ("windows", "wsl")
@@ -615,16 +641,23 @@ class Application:
         bindings: dict[str, source_bindings.CodexBinding],
         trigger: str,
         signal: threading.Event,
+        quota_members: dict[str, int],
     ) -> None:
         try:
             job = self.jobs[job_id]
             for entry in job["sources"]:
                 if binding := bindings.get(entry["kind"]):
                     self._sync_source(entry, binding, trigger, signal)
+            for entry in job["sources"]:
+                binding = bindings.get(entry["kind"])
+                if binding is not None and binding.source_id in quota_members:
+                    self._sync_quota_source(
+                        entry, binding, quota_members[binding.source_id], signal,
+                    )
             with self.lock:
                 configured = [entry for entry in job["sources"] if entry["configured"]]
                 states = {entry["status"] for entry in configured}
-                if "cancelled" in states:
+                if signal.is_set() or "cancelled" in states:
                     status = "cancelled"
                 elif states <= SOURCE_SUCCESS:
                     status = "completed"
@@ -653,6 +686,92 @@ class Application:
                 self.sync_cancels.pop(job_id, None)
                 self.workers.pop(job_id, None)
 
+    def _sync_quota_source(
+        self,
+        entry: dict[str, Any],
+        binding: source_bindings.CodexBinding,
+        since_at: int,
+        signal: threading.Event,
+    ) -> None:
+        progress: dict[str, Any] = {
+            "phase": "inventory", "batch": 1, "read_bytes": 0,
+            "total_bytes": None, "committed_bytes": 0,
+        }
+        outcome: dict[str, Any] = {
+            "status": "running", "observations": 0, "links": 0, "progress": progress,
+            "source_id": binding.source_id, "since": _quota_since_day(since_at),
+        }
+
+        def show_reading(read: int, total: int) -> None:
+            with self.lock:
+                progress.update(phase="reading", read_bytes=read, total_bytes=total)
+
+        plan = codex_sessions.ScanPlan(on_read=show_reading)
+        with self.lock:
+            entry["quota"] = outcome
+        first_at = last_at = None
+        try:
+            if entry["status"] == "unavailable":
+                raise AppError(
+                    entry.get("code", "source_unavailable"),
+                    "无法读取该端 Codex 日志，已采集的额度记录仍可查看。",
+                    409,
+                )
+            while True:
+                if signal.is_set() or self.cancel.is_set():
+                    raise AppError("sync_cancelled", "额度采集已取消。", 409)
+                result = self.store.capture_quota(
+                    binding.source, binding.source_id, since_at, cancel=signal, plan=plan,
+                )
+                if type(result.get("first_at")) is int:
+                    first_at = result["first_at"] if first_at is None else min(
+                        first_at, result["first_at"]
+                    )
+                if type(result.get("last_at")) is int:
+                    last_at = result["last_at"] if last_at is None else max(
+                        last_at, result["last_at"]
+                    )
+                with self.lock:
+                    for key in ("observations", "links"):
+                        outcome[key] += result[key]
+                    outcome["quota_revision"] = result["quota_revision"]
+                    if first_at is not None and last_at is not None:
+                        outcome["coverage_from"] = time_ranges.at_epoch(first_at).isoformat()
+                        outcome["coverage_through"] = time_ranges.at_epoch(last_at).isoformat()
+                    progress.update(
+                        read_bytes=plan.read_bytes, committed_bytes=plan.read_bytes,
+                        total_bytes=plan.total_bytes,
+                    )
+                    if not plan.has_more:
+                        progress["phase"] = "complete"
+                        outcome["status"] = (
+                            "partial" if result["coverage"] == "partial" else "completed"
+                        )
+                        if outcome["status"] == "partial":
+                            outcome["message"] = "部分日志未能读取，周期覆盖可能不完整。"
+                        elif first_at is None:
+                            outcome["message"] = "所选范围的日志中暂无可核实的主周额度快照。"
+                        break
+                    progress.update(phase="reading", batch=progress["batch"] + 1)
+        except AppError as error:
+            with self.lock:
+                status = "failed"
+                if error.code == "sync_cancelled":
+                    status = "cancelled"
+                elif error.code in {"source_unavailable", "wsl_unavailable"}:
+                    status = "unavailable"
+                outcome.update(status=status, code=error.code, message=error.message)
+                progress.update(phase="paused" if status == "cancelled" else "blocked")
+        except Exception:
+            with self.lock:
+                outcome.update(
+                    status="failed", code="quota_sync_failed",
+                    message="额度采集未完成，已保存的周期仍可查看。",
+                )
+                progress["phase"] = "blocked"
+        with suppress(AppError):
+            quota_scope.record_attempt(self.store, binding.source_id, outcome)
+
     def _start_sync(self, body: dict[str, Any]) -> dict[str, Any]:
         trigger = _string(body, "trigger", "manual", 16)
         if trigger not in {"startup", "manual"} or set(body) - {"trigger"}:
@@ -664,6 +783,7 @@ class Application:
             bindings = source_bindings.configured_codex_sources(self.store)
             if not bindings:
                 raise AppError("source_binding_required", "请先在数据来源中确认 Codex 来源。", 409)
+            quota_members = quota_scope.capture_sources(self.store, bindings)
             job_id = secrets.token_hex(16)
             job: dict[str, Any] = {
                 "id": job_id,
@@ -677,10 +797,16 @@ class Application:
                     entry["status"] = "ready"
                     for field in ("message", "result", "code"):
                         entry.pop(field, None)
+                    source_id = bindings[entry["kind"]].source_id
+                    if source_id in quota_members:
+                        entry["quota"] = {
+                            "status": "ready", "source_id": source_id,
+                            "since": _quota_since_day(quota_members[source_id]),
+                        }
             signal = threading.Event()
             worker = threading.Thread(
                 target=self._sync_worker,
-                args=(job_id, bindings, trigger, signal),
+                args=(job_id, bindings, trigger, signal, quota_members),
                 name="aha-codex-sync",
                 daemon=True,
             )
@@ -833,7 +959,53 @@ class Application:
             "amount_note": _string(claim, "amount_note", limit=4000),
         }
 
+    def _quota_read(self, path: str, query: dict[str, list[str]]) -> dict[str, Any]:
+        if path == "/api/quota-cycles":
+            fields = _quota_parameters(query, {"kind", "cursor", "size", "summary"})
+            summary = fields.get("summary", "1")
+            if summary not in {"0", "1"}:
+                raise AppError("invalid_quota_filter", "周期摘要选项不正确。")
+            return self.store.list_quota_cycles(
+                kind=fields.get("kind", "all"), cursor=fields.get("cursor"),
+                size=_quota_page_size(fields), include_summary=summary == "1",
+            )
+        if path == "/api/quota-cycles/compare":
+            fields = _quota_parameters(query, {"kind", "ids", "as_of", "revision"})
+            cycle_ids = fields.get("ids", "").split(",")
+            if not all(re.fullmatch(SAFE_ID, cycle_id) for cycle_id in cycle_ids):
+                raise AppError("invalid_quota_filter", "请选择有效的额度周期。")
+            if not fields.get("as_of") or not fields.get("revision"):
+                raise AppError("invalid_quota_filter", "周期对比资料不完整，请刷新周期列表。")
+            return self.store.compare_quota_cycles(
+                kind=fields.get("kind", "all"), cycle_ids=cycle_ids,
+                as_of=fields["as_of"], revision=fields["revision"],
+            )
+        match = re.fullmatch(r"/api/quota-cycles/" + SAFE_ID + r"(?:/(details|evidence))?", path)
+        if not match:
+            raise AppError("not_found", "未找到此内容。", 404)
+        if match[2] == "evidence":
+            _quota_parameters(query, set())
+            return self.store.quota_cycle_evidence(match[1])
+        allowed = {"project_id", "model"}
+        if match[2] == "details":
+            fields = _quota_parameters(
+                query, allowed | {"view", "as_of", "revision", "cursor", "size"},
+            )
+            return self.store.quota_cycle_details(
+                match[1], project_id=fields.get("project_id", "all"),
+                model=fields.get("model", "all"),
+                view=fields.get("view", "matched"), size=_quota_page_size(fields),
+                cursor=fields.get("cursor"), revision=fields.get("revision"),
+                as_of=fields.get("as_of"),
+            )
+        fields = _quota_parameters(query, allowed)
+        return self.store.quota_cycle(
+            match[1], project_id=fields.get("project_id", "all"), model=fields.get("model", "all"),
+        )
+
     def get(self, path: str, query: dict[str, list[str]]) -> Any:
+        if path == "/api/quota-cycles" or path.startswith("/api/quota-cycles/"):
+            return self._quota_read(path, query)
         if path == "/api/status":
             return self.status()
         if path == "/api/codex-sources":
@@ -917,6 +1089,22 @@ class Application:
         raise AppError("not_found", "未找到此内容。", 404)
 
     def post(self, path: str, body: dict[str, Any]) -> Any:
+        if path == "/api/quota-scope":
+            with self.lock:
+                self._check_sync_available()
+                return self.store.set_quota_scope(body)
+        if match := re.fullmatch(r"/api/quota-cycles/" + SAFE_ID + r"/reason", path):
+            kind = body.get("kind")
+            revision = body.get("expected_revision")
+            if (
+                set(body) != {"kind", "expected_revision"}
+                or (kind is not None and (
+                    not isinstance(kind, str) or kind not in {"natural", "card", "direct"}
+                ))
+                or type(revision) is not int or revision < 0
+            ):
+                raise AppError("invalid_quota_reason", "请选择已核实的开启方式并刷新后重试。")
+            return self.store.set_quota_cycle_reason(match[1], kind, expected_revision=revision)
         if path == "/api/projects/directories/visibility":
             return self.store.update_project_directory_visibility(body)
         if path == "/api/projects/preview":
