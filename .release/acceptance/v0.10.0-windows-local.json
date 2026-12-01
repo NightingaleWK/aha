@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "source_sha": "329a8474ed9b8d8760cc1b3531e1422695802957",
+  "artifact_sha256": "648dcd0a7263fa6cc46bf3bba6002e379dd44388de1e892ec6f2f2142f07e08b",
+  "runtime_sha256": "2d64ab084e0aa6c3d8ffab874ef7a08fd35b4fbf452dc1353e89d06dc7ea8642",
+  "completed_at": "2026-12-01T11:18:10+08:00",
+  "fingerprints": {
+    "full": "9d2d19ced99c1740da96fe977c479803948c08fec83f359d755808eaa6d6df0a",
+    "tray": "edd6a8248034e465043b30b1fc944ef154f80724689c310f413840af40d94206",
+    "materials": "d5a03f9de8302611b4b44731c4f93f9bb80fe12e15cd0d6f72d506b89f63a9c9",
+    "recipe": "bc1b83967159c74e11c8372ca9a5c8d596efb345a05735ef944f0d7f613402df"
+  },
+  "checks": [
+    "directory",
+    "onefile",
+    "browser",
+    "tray",
+    "excel",
+    "print"
+  ],
+  "evidence": [
+    {
+      "scope": "directory",
+      "sha256": "6615cd9a9bcc526816d502a62973a85f46ed83e39d10d1c4bd11b73934e8a814",
+      "description": "本机构建并运行 Windows 目录版，验证真实 HTTP、备份、冻结材料、重开退出和周期筛选。"
+    },
+    {
+      "scope": "onefile",
+      "sha256": "147fd07d1d176ff76d624b4046e3e16dc0e325d7bb641bab10463a3c5e64068f",
+      "description": "本机运行 Windows 单文件版，核对 PE、资源、同步、备份和原包，并核对桌面交付副本的字节与运行。"
+    },
+    {
+      "scope": "browser",
+      "sha256": "d97680f20eeff595ea525db61fae65189fc0128285eb084dd34453cc4497fefb",
+      "description": "Windows Chrome 用含 24 个周期、9.6 万条明细的合成台账实测筛选、按需对比和翻页。"
+    },
+    {
+      "scope": "tray",
+      "sha256": "e23f5c911b6a8d40eb75552d9a0356b0b40dfa755a6c01299566b7cf411f65b8",
+      "description": "维护者确认实点本机优化版的托盘双击重开、右键打开与退出三项均正常。"
+    },
+    {
+      "scope": "excel",
+      "sha256": "cf9324fa12263be73d6d86b8cbd4282c398120113927234298d4f6f4aee29e0a",
+      "description": "Microsoft Excel 16 COM 打开单文件版生成的合成逐笔及日汇总 CSV，逐格核对字段与精确值。"
+    },
+    {
+      "scope": "print",
+      "sha256": "8c49f94bd3bd91e0d4d907e4cc68e3a5bcb5516150148d9eb01bfc9953cf72df",
+      "description": "Windows Chrome 将单文件版的合成材料打印为 A4 PDF，核对尺寸与精确参考成本并逐页查看。"
+    }
+  ]
+}
