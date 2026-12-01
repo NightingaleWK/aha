@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "version": "0.10.0",
+  "base_sha": "5da1fa70fdb1970fa21315a18460902822a6cd41",
+  "previous_tag": "v0.9.0",
+  "fragment_ids": [
+    "codex-quota-cycles"
+  ],
+  "notes_sha256": "6229f096eb928de0a617750b9cf9821926ab4b93e0b73fe82bb9c3198dd05e76"
+}
