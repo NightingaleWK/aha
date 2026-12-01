@@ -867,3 +867,35 @@ v0.5.1已正式公开，发布源码f044119；功能PR11与发布PR12均合入ma
 ### Status
 
 [OK] **Completed**
+
+
+## Session 33: 周期统计与 v0.10.0 本机验收
+<!-- trellis-session: v=2 fp=81fd7baac2a662c3 -->
+
+**Date**: 2026-12-01
+**Task**: 周期统计与 v0.10.0 本机验收
+**Branch**: `codex/codex-quota-cycles`
+
+### Summary
+
+完成 Codex 周额度周期、开启方式查询提速和 Windows 桌面交付。用户试用确认切换提速、实点托盘三项通过，开始准备 v0.10.0。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `329a847` | feat: 新增 Codex 周额度周期统计 |
+| `8420879` | chore: 记录 v0.10.0 本机 Windows 验收 |
+
+### Testing
+
+- [OK] Windows Chrome 同一份 9.6 万条合成明细，筛选到首屏中位耗时 17.84 秒至 0.57 秒。
+- [OK] Directory、OneFile、浏览器、托盘实点、Excel、A4 通过。
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 走功能 PR 和发布 PR 的 Windows CI，核对正式候选。

@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 32
-- **Last Active**: 2026-11-30
+- **Total Sessions**: 33
+- **Last Active**: 2026-12-01
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~869 | Active |
+| `journal-1.md` | ~901 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 33 | 2026-12-01 | 周期统计与 v0.10.0 本机验收 | `329a847`, `8420879` | `codex/codex-quota-cycles` |
 | 32 | 2026-11-30 | 隐藏未绑定目录与 v0.9.0 验收 | `b974c7f475f4bd37142258aad41fc6703c7cb9ac` | `main` |
 | 31 | 2026-11-30 | 表格默认按日期降序 | `3bc39dae261bbefc762db287c5c43dbbc7422cb9` | `codex/default-date-sort` |
 | 30 | 2026-11-30 | 一键同步全部日志与进度提示 | `510c329` | `codex/sync-progress` |
