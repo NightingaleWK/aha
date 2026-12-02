@@ -11,9 +11,10 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
+from legacy_billing_fixtures import archive_usage
 from native_usage_fixtures import CACHED, COST, INPUT, MODEL, OUTPUT, SESSION, START, write_rollout
 from test_codex_sessions import STAMP, _context, _header, _response, _snapshot, _tokens
-from test_storage_helpers import claim, detail, rollup, source_data
+from test_storage_helpers import detail, rollup, source_data
 
 from aha import backup, ledger
 from aha.codex_sessions import CodexSource
@@ -95,9 +96,7 @@ class ReconciliationBatchTests(unittest.TestCase):
         rows[-2]["input_tokens"] = INPUT + 1
         rows[-2]["cache_read_tokens"] = CACHED + 1
         self.store.sync_data(source_data(rows))
-        analysis = self.store.analyze("2026-10-26", "2026-10-26")
-        batch = self.store.create_batch(analysis, claim(), "fixture-frozen-legacy-claim")
-        package, _ = self.store.download(batch["id"], batch["version"])
+        _, (package,) = archive_usage(self.store)
         original_package = package.read_bytes()
 
         write_rollout(self.source, count)
@@ -106,7 +105,7 @@ class ReconciliationBatchTests(unittest.TestCase):
         filters = {"source_id": "windows", "start_date": "2026-10-26", "end_date": "2026-10-26",
                    "eligibility": "batch", "type": "identity"}
         page = self.store.reconciliation_page(filters, size=200)
-        self.assertEqual((page["total"], page["eligible_count"]), (count - 2, count - 2))
+        self.assertEqual((page["total"], page["eligible_count"]), (count - 1, count - 1))
         self.assertEqual(len(page["cases"]), 200)
         self.assertTrue(all(case["batch_eligible"] for case in page["cases"]))
         self.assertNotIn("current_summary", page["cases"][0])
@@ -116,7 +115,7 @@ class ReconciliationBatchTests(unittest.TestCase):
         self.assertEqual(page["sources"], [{"id": "windows", "name": "Windows Codex"}])
         self.assertEqual(self.store.reconciliation_page({"source_id": "wsl"})["total"], 0)
         self.assertEqual(self.store.reconciliation_page({"end_date": "2026-10-25"})["total"], 0)
-        self.assertEqual(self.store.reconciliation_page({"eligibility": "manual"})["total"], 2)
+        self.assertEqual(self.store.reconciliation_page({"eligibility": "manual"})["total"], 1)
 
         ids = [case["id"] for case in page["cases"]]
         cursor = page["next_cursor"]
@@ -124,11 +123,11 @@ class ReconciliationBatchTests(unittest.TestCase):
             next_page = self.store.reconciliation_page(filters, size=200, cursor=cursor)
             ids.extend(case["id"] for case in next_page["cases"])
             cursor = next_page["next_cursor"]
-        self.assertEqual(len(ids), count - 2)
-        self.assertEqual(len(set(ids)), count - 2)
+        self.assertEqual(len(ids), count - 1)
+        self.assertEqual(len(set(ids)), count - 1)
 
         request, expected_count = self.request_batch(page, filters)
-        self.assertEqual(expected_count, count - 2)
+        self.assertEqual(expected_count, count - 1)
         revisions = self.store.revisions()
         with (
             patch.object(ledger, "reclassify", wraps=ledger.reclassify) as reclassify,
@@ -140,20 +139,27 @@ class ReconciliationBatchTests(unittest.TestCase):
         reclassify.assert_not_called()
         refresh.assert_called_once()
         self.assertEqual(result["data_revision"], revisions["data_revision"] + 1)
-        self.assertEqual(result["claim_revision"], revisions["claim_revision"])
+        self.assertNotIn("claim_revision", result)
         self.assertEqual(result["classification_revision"], revisions["classification_revision"])
-        self.assertEqual((result["resolved_count"], result["open_count"]), (count - 2, 2))
-        self.assertEqual(self.store.download(batch["id"], batch["version"])[0].read_bytes(),
-                         original_package)
+        self.assertEqual((result["resolved_count"], result["open_count"]), (count - 1, 1))
+        self.assertEqual(package.read_bytes(), original_package)
         with self.store.read_connection() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM usage_claims").fetchone()[0],
                              count)
-            self.assertEqual(
-                connection.execute(
+            self.assertEqual({
+                choice: (reason, n) for choice, reason, n in connection.execute(
                     "SELECT choice,reason,COUNT(*) FROM reconciliation_events GROUP BY 1,2"
-                ).fetchone()[:],
-                ("same", request["reason"], count - 2),
-            )
+                )
+            }, {"same": (request["reason"], count - 2),
+                ledger.SAME_CANDIDATE: (request["reason"], 1)})
+            revised_key = record_key(rows[-1])
+            self.assertEqual(connection.execute(
+                "SELECT total_cost_usd FROM usage_records WHERE record_key=?", (revised_key,),
+            ).fetchone()[0], COST)
+            self.assertEqual(connection.execute(
+                "SELECT json_extract(frozen_json,'$.total_cost_usd') FROM revision_members "
+                "WHERE record_key=?", (revised_key,),
+            ).fetchone()[0], "0.9")
 
         with self.assertRaises(AppError) as stale:
             self.store.reconciliation_page(filters, cursor=page["next_cursor"])
@@ -370,9 +376,8 @@ class ReconciliationBatchTests(unittest.TestCase):
         key = record_key(historic)
         project = self.store.save_project(None, "保留的人工项目", "", [])["project"]["id"]
         self.store.assign_keys([key], project)
-        old_analysis = self.store.analyze("2026-10-26", "2026-10-26")
-        old_batch = self.store.create_batch(old_analysis, claim(), "fixture-other-claim")
-        old_package = self.store.download(old_batch["id"], old_batch["version"])[0].read_bytes()
+        _, (old_package,) = archive_usage(self.store, [record_key(archived)])
+        original_package = old_package.read_bytes()
         self.write_paired_rollout(
             PAIRED_RESPONSE, PAIRED_SNAPSHOT, _response("equal", 2, equal_time),
         )
@@ -458,8 +463,6 @@ class ReconciliationBatchTests(unittest.TestCase):
         self.assertEqual(analysis["summary"]["total_cost_usd"], COST)
         found = self.store.analysis_details(analysis)["rows"][0]
         self.assertEqual((found["record_key"], found["assignment_origin"]), (key, "manual"))
-        new_batch = self.store.create_batch(analysis, claim(), "fixture-adopted-claim")
-        new_package = self.store.download(new_batch["id"], new_batch["version"])[0].read_bytes()
 
         archive = self.root / "adopted.aha-backup"
         backup.create_backup(self.store.data_dir, archive)
@@ -467,38 +470,31 @@ class ReconciliationBatchTests(unittest.TestCase):
         backup.restore_backup(archive, restored_path)
         restored = Store(restored_path)
         self.addCleanup(restored.close)
-        for batch, package in ((old_batch, old_package), (new_batch, new_package)):
-            self.assertEqual(restored.download(batch["id"], batch["version"])[0].read_bytes(),
-                             package)
+        self.assertEqual((restored.data_dir / "packages" / old_package.name).read_bytes(),
+                         original_package)
         self.assertEqual(restored.analyze(
-            "2026-11-24", "2026-11-24", project, availability_mode="all",
+            "2026-11-24", "2026-11-24", project,
         )["summary"]["total_cost_usd"], COST)
         self.assertEqual(restored.analyze(
             "2026-11-24", "2026-11-24", project,
-        )["summary"]["record_count"], 0)
+        )["summary"]["record_count"], 1)
 
-    def test_paired_amount_diff_becomes_manual_after_claim_and_keeps_frozen_cost(self) -> None:
+    def test_paired_amount_diff_with_archive_can_adopt_without_changing_frozen_cost(self) -> None:
         historic_cost = "0.44550001"
         page = self.seed_paired(cost_usd=historic_cost)
         request, _ = self.request_batch(page, {})
         analysis = self.store.analyze("2026-11-24", "2026-11-24")
         self.assertEqual(analysis["summary"]["total_cost_usd"], historic_cost)
-        frozen = self.store.create_batch(analysis, claim(), "fixture-claimed-historical-cost")
-        package, _ = self.store.download(frozen["id"], frozen["version"])
+        _, (package,) = archive_usage(self.store, [record_key(legacy_native_row(0))])
         original_bytes = package.read_bytes()
-        self.assertEqual(self.store.reconciliation_page({})["eligible_count"], 0)
-        with self.assertRaises(AppError) as stale:
-            self.store.apply_reconciliation_batch(request)
-        self.assertEqual(stale.exception.code, "stale_reconciliation_batch")
-        historic_case = page["cases"][0]
-        self.store.resolve_reconciliation(
-            historic_case["id"], "same", "单笔确认入账历史", historic_case["generation"],
-        )
-        self.assertEqual(self.store.analyze(
-            "2026-11-24", "2026-11-24", availability_mode="all",
-        )["summary"]["total_cost_usd"], historic_cost)
-        self.assertEqual(self.store.download(frozen["id"], frozen["version"])[0].read_bytes(),
-                         original_bytes)
+        self.assertEqual(self.store.reconciliation_page({})["eligible_count"], 1)
+        result = self.store.apply_reconciliation_batch(request)
+        self.assertEqual(result["resolved_count"], 1)
+        self.assertEqual(self.store.analyze("2026-11-24", "2026-11-24")[
+            "summary"]["total_cost_usd"], COST)
+        self.assertEqual(package.read_bytes(), original_bytes)
+        saved = self.store._db.execute("SELECT frozen_json FROM revision_members").fetchone()[0]
+        self.assertEqual(json.loads(saved)["total_cost_usd"], historic_cost)
 
     def test_legacy_projection_rollup_does_not_block_confirming_paired_details(self) -> None:
         historic_cost = "0.335501"

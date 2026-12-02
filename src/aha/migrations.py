@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -12,8 +14,8 @@ from .domain import AppError
 if TYPE_CHECKING:
     from .storage import Store
 
-SCHEMA_VERSION = 7
-SUPPORTED_BACKUP_SCHEMAS = (3, 4, 5, 6, SCHEMA_VERSION)
+SCHEMA_VERSION = 8
+SUPPORTED_BACKUP_SCHEMAS = (3, 4, 5, 6, 7, SCHEMA_VERSION)
 MONTHLY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS monthly_usage_stats(month TEXT NOT NULL,
  project_id TEXT NOT NULL,model TEXT NOT NULL,kind TEXT NOT NULL,state TEXT NOT NULL,
@@ -188,7 +190,8 @@ CREATE TABLE codex_quota_reason_events(id INTEGER PRIMARY KEY,cycle_id TEXT NOT 
  confirmed_at TEXT NOT NULL,quota_revision INTEGER NOT NULL);
 CREATE INDEX quota_reason_history ON codex_quota_reason_events(cycle_id,id);
 """
-SCHEMA = SCHEMA_V6 + QUOTA_SCHEMA
+SCHEMA_V7 = SCHEMA_V6 + QUOTA_SCHEMA
+SCHEMA = SCHEMA_V7
 DETAIL_ONLY_GUARDS = (
     """CREATE TRIGGER usage_records_detail_insert BEFORE INSERT ON usage_records
     WHEN NEW.kind!='detail' BEGIN SELECT RAISE(ABORT,'aha_detail_required'); END""",
@@ -197,6 +200,68 @@ DETAIL_ONLY_GUARDS = (
 )
 ARCHIVED_CLAIM_INDEX = """CREATE INDEX usage_claim_archived_day
     ON usage_claims(json_extract(member_json,'$.date')) WHERE kind='rollup'"""
+
+
+def initialize_reimbursement_archive(connection: sqlite3.Connection) -> None:
+    """Keep the original reimbursement tables for historical backup validation."""
+    statements = (
+        "CREATE TABLE billing_sequence(id INTEGER PRIMARY KEY CHECK(id=1),"
+        "next_number INTEGER NOT NULL)",
+        "INSERT INTO billing_sequence VALUES(1,1)",
+        """CREATE TABLE batches(
+            id TEXT PRIMARY KEY,number INTEGER NOT NULL UNIQUE,created_at TEXT NOT NULL,
+            active_version INTEGER NOT NULL,lifecycle TEXT NOT NULL
+              CHECK(lifecycle IN ('active','voided')),
+            generation INTEGER NOT NULL CHECK(generation>=1),voided_at TEXT,void_reason TEXT,
+            FOREIGN KEY(id,active_version) REFERENCES revisions(batch_id,version)
+              DEFERRABLE INITIALLY DEFERRED)""",
+        """CREATE TABLE revisions(
+            batch_id TEXT NOT NULL REFERENCES batches(id),version INTEGER NOT NULL,
+            created_at TEXT NOT NULL,status TEXT NOT NULL
+              CHECK(status IN ('draft','submitted','reimbursed')),
+            status_updated_at TEXT NOT NULL,analysis_json TEXT NOT NULL,claim_json TEXT NOT NULL,
+            selection_hash TEXT NOT NULL,business_hash TEXT NOT NULL,
+            zip_path TEXT NOT NULL,zip_hash TEXT NOT NULL,file_name TEXT NOT NULL,
+            frozen_hash TEXT NOT NULL,PRIMARY KEY(batch_id,version))""",
+        """CREATE TABLE revision_members(
+            batch_id TEXT NOT NULL,version INTEGER NOT NULL,record_key TEXT NOT NULL,
+            usage_version_id INTEGER NOT NULL REFERENCES usage_versions(id),kind TEXT NOT NULL,
+            scope_key TEXT NOT NULL,semantic_key TEXT,member_json TEXT NOT NULL,
+            frozen_json TEXT NOT NULL,PRIMARY KEY(batch_id,version,record_key),
+            FOREIGN KEY(batch_id,version) REFERENCES revisions(batch_id,version))""",
+        "CREATE INDEX revision_member_record ON revision_members(record_key,batch_id,version)",
+        """CREATE TABLE usage_claims(
+            record_key TEXT PRIMARY KEY,batch_id TEXT NOT NULL,owner_version INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('detail','rollup')),scope_key TEXT NOT NULL,
+            semantic_key TEXT,member_json TEXT NOT NULL,
+            FOREIGN KEY(batch_id,owner_version) REFERENCES revisions(batch_id,version))""",
+        "CREATE INDEX usage_claim_scope ON usage_claims(scope_key,kind)",
+        "CREATE INDEX usage_claim_semantic ON usage_claims(semantic_key) "
+        "WHERE semantic_key IS NOT NULL",
+        "CREATE INDEX usage_claim_owner ON usage_claims(batch_id)",
+        """CREATE TABLE batch_events(
+            id INTEGER PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES batches(id),version INTEGER,
+            action TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,
+            from_version INTEGER,to_version INTEGER,old_status TEXT,new_status TEXT)""",
+        """CREATE TABLE idempotency(
+            key TEXT PRIMARY KEY,operation TEXT NOT NULL,request_signature TEXT NOT NULL,
+            batch_id TEXT NOT NULL,version INTEGER NOT NULL,
+            FOREIGN KEY(batch_id,version) REFERENCES revisions(batch_id,version))""",
+        """CREATE TRIGGER batch_events_no_update BEFORE UPDATE ON batch_events
+            BEGIN SELECT RAISE(ABORT,'aha_immutable_history'); END""",
+        """CREATE TRIGGER batch_events_no_delete BEFORE DELETE ON batch_events
+            BEGIN SELECT RAISE(ABORT,'aha_immutable_history'); END""",
+        """CREATE TRIGGER revision_members_no_update BEFORE UPDATE ON revision_members
+            BEGIN SELECT RAISE(ABORT,'aha_immutable_members'); END""",
+        """CREATE TRIGGER revision_members_no_delete BEFORE DELETE ON revision_members
+            BEGIN SELECT RAISE(ABORT,'aha_immutable_members'); END""",
+        """CREATE TRIGGER revisions_facts_no_update BEFORE UPDATE OF
+            created_at,analysis_json,claim_json,selection_hash,business_hash,
+            zip_path,zip_hash,file_name,frozen_hash ON revisions
+            BEGIN SELECT RAISE(ABORT,'aha_immutable_revision'); END""",
+    )
+    for statement in statements:
+        connection.execute(statement)
 
 
 @lru_cache(maxsize=len(SUPPORTED_BACKUP_SCHEMAS))
@@ -209,7 +274,7 @@ def schema_definition(
     connection = sqlite3.connect(":memory:")
     try:
         connection.executescript(
-            {3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5, 6: SCHEMA_V6,
+            {3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V5, 6: SCHEMA_V6, 7: SCHEMA_V7,
              SCHEMA_VERSION: SCHEMA}[version]
         )
         initialize_monthly(connection)
@@ -219,9 +284,7 @@ def schema_definition(
             for statement in DETAIL_ONLY_GUARDS:
                 connection.execute(statement)
         initialize_query_indexes(connection)
-        from . import batches
-
-        batches.initialize_schema(connection)
+        initialize_reimbursement_archive(connection)
         if version >= 6:
             connection.execute(ARCHIVED_CLAIM_INDEX)
         tables = {
@@ -289,9 +352,22 @@ def upgrade_schema3(connection: sqlite3.Connection, now: str) -> None:
         raise AppError("storage_damaged", "资料关联校验失败，升级未完成。", 409)
 
 
+def _verified_pair_seconds(connection: sqlite3.Connection, version_id: int) -> Iterator[int]:
+    from .codex_sessions import _timestamp
+
+    with closing(connection.execute("""
+        SELECT json_extract(evidence_json,'$.snapshot_timestamp')
+        FROM codex_event_evidence WHERE version_id=?
+          AND json_extract(evidence_json,'$.kind')='response'
+          AND json_extract(evidence_json,'$.pending_reason') IS NULL
+    """, (version_id,))) as cursor:
+        for row in cursor:
+            if (stamp := _timestamp(row[0])) is not None:
+                yield stamp[0]
+
+
 def _retire_rollup_only_cases(connection: sqlite3.Connection) -> None:
     from . import ledger
-    from .codex_sessions import _timestamp
 
     for case_id, version_id, raw_payload in connection.execute("""
         SELECT c.id,v.id,v.payload_json FROM reconciliation_cases c
@@ -305,17 +381,9 @@ def _retire_rollup_only_cases(connection: sqlite3.Connection) -> None:
             payload = json.loads(raw_payload)
             if payload.get("data_source") != "codex_native":
                 continue
-            pairs = (
-                stamp[0] for row in connection.execute("""
-                    SELECT json_extract(evidence_json,'$.snapshot_timestamp')
-                    FROM codex_event_evidence WHERE version_id=?
-                      AND json_extract(evidence_json,'$.kind')='response'
-                      AND json_extract(evidence_json,'$.pending_reason') IS NULL
-                """, (version_id,))
-                if (stamp := _timestamp(row[0])) is not None
-            )
             detail, session = ledger.historical_detail_overlap(
-                connection, payload, ledger.record_projection(payload, "detail"), pairs
+                connection, payload, ledger.record_projection(payload, "detail"),
+                _verified_pair_seconds(connection, version_id),
             )
             if detail or session:
                 continue
@@ -324,9 +392,6 @@ def _retire_rollup_only_cases(connection: sqlite3.Connection) -> None:
 
 def _retire_rollups(connection: sqlite3.Connection) -> None:
     """Delete retired facts while keeping versions referenced by frozen materials."""
-    from . import ledger
-
-    before = connection.total_changes
     connection.execute(ARCHIVED_CLAIM_INDEX)
     connection.execute("""CREATE TEMP TABLE retired_usage_keys AS
         SELECT record_key FROM usage_records WHERE kind='rollup'
@@ -400,17 +465,6 @@ def _retire_rollups(connection: sqlite3.Connection) -> None:
     connection.execute("""UPDATE sync_runs
         SET result_json=json_remove(result_json,'$.observed.rollup')
         WHERE json_type(result_json,'$.observed.rollup') IS NOT NULL""")
-    changed = connection.total_changes != before
-    if changed or connection.execute(
-        "SELECT 1 FROM usage_claims WHERE kind='rollup' LIMIT 1"
-    ).fetchone() is not None:
-        ledger.refresh_availability(connection)
-    if changed:
-        connection.execute("""UPDATE settings SET value=CAST(value AS INTEGER)+1
-            WHERE key IN ('revision','data_revision')""")
-    else:
-        connection.execute("DELETE FROM daily_usage_stats WHERE kind='rollup'")
-        connection.execute("DELETE FROM monthly_usage_stats WHERE kind='rollup'")
 
     for table in ("retired_usage_keys", "retired_usage_versions", "retired_usage_cases"):
         connection.execute(f"DROP TABLE temp.{table}")
@@ -418,6 +472,106 @@ def _retire_rollups(connection: sqlite3.Connection) -> None:
     connection.execute("DROP INDEX codex_history_rollup_day")
     for statement in DETAIL_ONLY_GUARDS:
         connection.execute(statement)
+
+
+def _archived_rollup_overlap() -> str:
+    # Required only when upgrading from before rollup retirement. Use both the
+    # current day and the paired day that the old policy used to find coverage.
+    claim = "usage_claims c INDEXED BY usage_claim_archived_day"
+    day = "json_extract(c.member_json,'$.date')"
+    model = "json_extract(c.member_json,'$.model')"
+    pricing = "json_extract(c.member_json,'$.pricing_model')"
+    matches = (
+        f"c.kind='rollup' AND ({model}=r.model OR "
+        f"COALESCE(NULLIF({pricing},''),{model})=COALESCE(NULLIF(r.pricing_model,''),r.model))"
+    )
+    paired = "date(substr(json_extract(e.evidence_json,'$.snapshot_timestamp'),1,19),'+8 hours')"
+    return f"""EXISTS(
+        SELECT 1 FROM {claim} WHERE {day}=r.day AND {matches}
+        UNION ALL
+        SELECT 1 FROM codex_event_evidence e JOIN {claim} ON {day}={paired} AND {matches}
+        WHERE e.version_id=r.version_id
+    )"""
+
+
+def _review_legacy_semantic_overlap(
+    connection: sqlite3.Connection, record_key: str, version_id: int, semantic_key: str,
+    source_id: str, payload: dict[str, object], day: str, model: str,
+) -> None:
+    from . import ledger
+
+    # The evidence table keeps only the first observation of a version from a
+    # source. Distinct requests from one source can have been seen together in
+    # a later import, so two stored run IDs do not establish a duplicate there.
+    with closing(connection.execute("""
+        SELECT other.record_key FROM usage_records other
+        JOIN usage_versions prior ON prior.id=other.version_id
+        WHERE other.semantic_key=? AND other.record_key!=? AND other.suppressed=0
+          AND prior.source_id!=?
+          AND (other.availability_state IN ('available','claimed')
+               OR (other.usage_reason='overlap' AND other.version_id<?))
+          AND NOT EXISTS (
+              SELECT 1 FROM record_evidence incoming
+              JOIN record_evidence seen ON seen.run_id=incoming.run_id
+              WHERE incoming.version_id=? AND seen.version_id=other.version_id)
+        ORDER BY other.record_key LIMIT 2
+    """, (semantic_key, record_key, source_id, version_id, version_id))) as cursor:
+        matches = [row[0] for row in cursor]
+    if len(matches) == 1:
+        ledger.create_case(
+            connection, "identity", "不同来源标识的用量可能来自会话重建，请先核对。",
+            {"date": day, "model": model, "other_record_key": matches[0]},
+            key=record_key, source_id=source_id,
+        )
+    elif matches:
+        ledger.create_case(
+            connection, "native_overlap", "这条用量可能与多条已入账明细重叠，请核实。",
+            {"date": day, "model": model, "pending_reason": "historical_usage_unverified",
+             "candidate_summary": ledger.reconciliation_usage_summary(payload)},
+            key=record_key, source_id=source_id,
+        )
+
+
+def _retire_reimbursement_states(
+    connection: sqlite3.Connection, *, retiring_rollups: bool,
+) -> None:
+    from . import ledger
+
+    overlap = "(r.availability_state='pending' AND r.usage_reason='overlap')"
+    if retiring_rollups and connection.execute(
+        "SELECT 1 FROM usage_claims WHERE kind='rollup' LIMIT 1"
+    ).fetchone() is not None:
+        # The broader archived-day match was introduced for native overlap.
+        # A pre-existing legacy detail with no hold has already been counted.
+        overlap += (" OR (json_extract(v.payload_json,'$.data_source')='codex_native'"
+                    f" AND {_archived_rollup_overlap()})")
+
+    # An archived reimbursement alone cannot hold a fact out of statistics.
+    # Reuse the ordinary review flow for any still-live potential duplicate.
+    with closing(connection.execute(f"""
+        SELECT r.record_key,r.version_id,r.semantic_key,v.source_id,v.payload_json,r.day,r.model
+        FROM usage_records r JOIN usage_versions v ON v.id=r.version_id
+        WHERE r.kind='detail' AND r.suppressed=0 AND ({overlap})
+          AND NOT EXISTS (
+              SELECT 1 FROM reconciliation_cases c
+              WHERE c.record_key IN (r.record_key,v.record_key)
+                AND c.type IN ('identity','native_overlap') AND c.state IN ('open','resolved'))
+    """)) as candidates:
+        for key, version_id, semantic, source_id, raw_payload, day, model in candidates:
+            payload = json.loads(raw_payload)
+            if payload.get("data_source") == "codex_native":
+                projection = {**ledger.record_projection(payload, "detail"), "record_key": key}
+                ledger.review_native_history_overlap(
+                    connection, payload, projection, source_id,
+                    _verified_pair_seconds(connection, version_id),
+                )
+            elif semantic:
+                _review_legacy_semantic_overlap(
+                    connection, key, version_id, semantic, source_id, payload, day, model
+                )
+    ledger.refresh_availability(connection)
+    connection.execute("""UPDATE settings SET value=CAST(value AS INTEGER)+1
+        WHERE key IN ('revision','data_revision')""")
 
 
 def upgrade(connection: sqlite3.Connection, version: int, now: str) -> None:
@@ -432,10 +586,13 @@ def upgrade(connection: sqlite3.Connection, version: int, now: str) -> None:
     if version <= 5:
         validate_structure(connection, 5)
         _retire_rollups(connection)
-    validate_structure(connection, 6)
-    for statement in QUOTA_SCHEMA.split(";"):
-        if statement.strip():
-            connection.execute(statement)
+    if version <= 6:
+        validate_structure(connection, 6)
+        for statement in QUOTA_SCHEMA.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+    validate_structure(connection, 7)
+    _retire_reimbursement_states(connection, retiring_rollups=version <= 5)
     connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     validate_structure(connection, SCHEMA_VERSION)
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
@@ -464,9 +621,7 @@ def initialize(store: Store, base_schema: str = "") -> None:
     initialize_query_indexes(connection)
     for statement in DETAIL_ONLY_GUARDS:
         connection.execute(statement)
-    from . import batches
-
-    batches.initialize_schema(connection)
+    initialize_reimbursement_archive(connection)
     connection.execute(ARCHIVED_CLAIM_INDEX)
     connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:

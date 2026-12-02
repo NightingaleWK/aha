@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from billing_fixtures import frozen_analysis
-from test_storage_helpers import claim, detail, metadata, source_data
+from legacy_billing_fixtures import archive_usage
+from test_storage_helpers import detail, metadata, source_data
 
 from aha import backup
 from aha.domain import AppError, record_key
@@ -83,21 +83,8 @@ class BackupTests(unittest.TestCase):
     ) -> None:
         project = self.store.config()["projects"][0]
         self.store.assign_keys([record_key(detail())], project["id"])
-        first = self.store.create_batch(
-            self.store.analyze("2026-10-26", "2026-10-26"), claim(), "original"
-        )
-        revised = self.store.create_batch(
-            frozen_analysis(self.store, first["id"]),
-            claim(purpose="完整保留历史版本"),
-            "revision",
-            first["id"],
-            expected_generation=first["generation"],
-            expected_active_version=first["version"],
-        )
-        self.store.void_batch(revised["id"], revised["generation"], "保留作废原包", "void")
-        active = self.store.create_batch(
-            self.store.analyze("2026-10-26", "2026-10-26"), claim(), "active"
-        )
+        first, _ = archive_usage(self.store, revision_count=2, lifecycle="voided")
+        active, _ = archive_usage(self.store, status="reimbursed")
         packages = {path.name: path.read_bytes() for path in (self.data / "packages").iterdir()}
         self.assertEqual(len(packages), 3)
         object_path = self.data / "objects" / "retained" / "projection.bin"
@@ -151,15 +138,17 @@ class BackupTests(unittest.TestCase):
             ):
                 with self.subTest(table=table):
                     self.assertEqual(self.rows(recovered, table), self.rows(self.store, table))
-            self.assertEqual(recovered.batch_detail(first["id"])["lifecycle"], "voided")
-            self.assertEqual(recovered.batch_detail(active["id"])["lifecycle"], "active")
             self.assertEqual(
-                recovered.analyze("2026-10-26", "2026-10-26")["summary"]["record_count"], 0
+                dict(recovered._db.execute("SELECT id,lifecycle FROM batches")),
+                {first: "voided", active: "active"},
             )
-            for row in self.rows(recovered, "revisions"):
-                batch_id, version = row[0], row[1]
-                path, _ = recovered.download(batch_id, version)
-                self.assertEqual(path.read_bytes(), packages[path.name])
+            self.assertEqual(
+                recovered.analyze("2026-10-26", "2026-10-26")["summary"]["record_count"], 1
+            )
+            for path, digest in recovered._db.execute("SELECT zip_path,zip_hash FROM revisions"):
+                restored_package = recovered.data_dir / path
+                self.assertEqual(restored_package.read_bytes(), packages[restored_package.name])
+                self.assertEqual(hashlib.sha256(restored_package.read_bytes()).hexdigest(), digest)
         finally:
             recovered.close()
 
@@ -351,7 +340,7 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(self.store.ledger_status()["counts"]["detail_count"], 1)
 
     def test_missing_package_cannot_be_hidden_by_removing_its_manifest_entry(self) -> None:
-        self.store.create_batch(self.store.analyze("2026-10-26", "2026-10-26"), claim(), "saved")
+        archive_usage(self.store)
         self.store.create_backup(self.archive)
 
         def remove_package(files: dict[str, bytes]) -> None:
@@ -370,10 +359,7 @@ class BackupTests(unittest.TestCase):
         self.assertFalse(self.restored.exists())
 
     def test_missing_or_changed_original_package_blocks_backup_without_partial_output(self) -> None:
-        saved = self.store.create_batch(
-            self.store.analyze("2026-10-26", "2026-10-26"), claim(), "one"
-        )
-        path, _ = self.store.download(saved["id"], 1)
+        _, (path,) = archive_usage(self.store)
         path.write_bytes(b"damaged")
         self.assert_code("backup_file_changed", lambda: self.store.create_backup(self.archive))
         self.assertFalse(self.archive.exists())

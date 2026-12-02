@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import patch
 
 import test_http
+from legacy_billing_fixtures import archive_usage
 
 from aha.domain import AppError
 from aha.server import BACKUP_CHUNK_BYTES
@@ -27,8 +28,6 @@ class BackupHTTPTests(unittest.TestCase):
     load_usage = test_http.HTTPTests.load_usage
     configure_windows = test_http.HTTPTests.configure_windows
     analyze = test_http.HTTPTests.analyze
-    claim = staticmethod(test_http.HTTPTests.claim)
-    save = test_http.HTTPTests.save
     tearDown = test_http.HTTPTests.tearDown
 
     def setUp(self) -> None:
@@ -104,8 +103,7 @@ class BackupHTTPTests(unittest.TestCase):
 
     def test_full_http_roundtrip_keeps_current_ledger_and_original_packages(self) -> None:
         self.load_usage(3)
-        saved = self.save(self.analyze())
-        original, _ = self.server.app.store.download(saved["batch_id"], saved["version"])
+        _, (original,) = archive_usage(self.server.app.store)
         original_hash = hashlib.sha256(original.read_bytes()).hexdigest()
         before = self.json("GET", "/api/ledger")
         job, raw = self.complete_backup()
@@ -120,7 +118,7 @@ class BackupHTTPTests(unittest.TestCase):
         self.assertEqual(restored["result"]["archive_sha256"], job["result"]["sha256"])
         self.assertTrue((target / "restore-info.json").is_file())
         with closing(Store(target)) as recovered:
-            archive, _ = recovered.download(saved["batch_id"], saved["version"])
+            archive = recovered.data_dir / "packages" / original.name
             self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), original_hash)
             self.assertEqual(recovered.ledger_status()["counts"], before["counts"])
             self.assertEqual(configured_codex_sources(recovered), {})

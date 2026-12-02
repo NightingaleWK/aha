@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from test_storage_helpers import claim, detail, metadata, rollup, source_data
+from legacy_billing_fixtures import archive_usage
+from test_storage_helpers import detail, metadata, rollup, source_data
 
 from aha.domain import AppError, content_hash, record_key
 from aha.projects import classify
@@ -40,7 +41,7 @@ class DirectoryBindingTests(unittest.TestCase):
         return self.store.apply_project_binding(preview["preview_id"], key or uuid4().hex)
 
     def summary(self, project: str = "all") -> dict:
-        return self.store.analyze("2026-10-01", "2026-10-31", project, availability_mode="all")[
+        return self.store.analyze("2026-10-01", "2026-10-31", project)[
             "summary"
         ]
 
@@ -68,9 +69,7 @@ class DirectoryBindingTests(unittest.TestCase):
         other = self.store.save_project(None, "旧人工项目", "", [])["project"]["id"]
         rows = [detail(f"row-{i}") for i in range(80)]
         self.store.sync_data(source_data(rows), metadata(), trust="live")
-        analysis = self.store.analyze("2026-10-01", "2026-10-31", original)
-        batch = self.store.create_batch(analysis, claim(), "directory-frozen-batch-key")
-        package, _ = self.store.download(batch["id"], 1)
+        _, (package,) = archive_usage(self.store)
         before_package = package.read_bytes()
         self.store.assign_keys([record_key(rows[0])], other)
         self.store.assign_sessions(["s1"], other)
@@ -85,7 +84,7 @@ class DirectoryBindingTests(unittest.TestCase):
         preview = self.preview()
         self.assertEqual(preview["summary"]["detail_count"], 80)
         self.assertEqual(preview["summary"]["changed_count"], 80)
-        self.assertEqual(preview["summary"]["claimed_count"], 80)
+        self.assertNotIn("claimed_count", preview["summary"])
         self.assertEqual(preview["transfers"][0]["from_project_id"], original)
         self.assertEqual(self.summary(other)["record_count"], 80)
         result = self.apply(preview)
@@ -117,6 +116,30 @@ class DirectoryBindingTests(unittest.TestCase):
             trust="live",
         )
         self.assertEqual(self.summary(project)["record_count"], 81)
+
+    def test_directory_and_manual_previews_use_same_verified_cost_as_analysis(self) -> None:
+        verified = detail("verified", total_cost_usd="0.02")
+        uncertain = detail("needs-review", created_at=verified["created_at"] + 1,
+                           total_cost_usd="0.3")
+        self.store.sync_data(source_data([verified, uncertain]), metadata(), trust="live")
+        conflicting = source_data([verified, {**uncertain, "total_cost_usd": "16"}])
+        conflicting["source"]["name"] = "independent-synthetic-backup"
+        self.store.sync_data(conflicting, metadata())
+        archive_usage(self.store, [record_key(verified)], status="reimbursed")
+        project = self.store.save_project(None, "人工项目", "", [])["project"]["id"]
+        directory = self.preview()
+        manual = self.store.preview_associations({
+            "action": "assign", "project_id": project, "filters": {"project_id": "unassigned"},
+        })
+        analytics = self.store.analyze("2026-10-26", "2026-10-26")
+        self.assertEqual(analytics["pending_count"], 1)
+        self.assertEqual(analytics["summary"]["total_cost_usd"], "0.02")
+        for preview in (directory, manual):
+            self.assertEqual(preview["summary"]["total_cost_usd"], "0.02")
+            self.assertEqual(preview["summary"]["pending_count"], 1)
+            self.assertTrue(any("待核对" in warning for warning in preview["warnings"]))
+        self.assertEqual(directory["summary"]["detail_count"], 2)
+        self.assertEqual(manual["summary"]["selected_detail_count"], 2)
 
     def test_late_directory_replaces_null_baseline_and_old_mode_is_not_changed(self) -> None:
         project = self.apply(self.preview())["project"]["id"]
@@ -329,7 +352,7 @@ class DirectoryBindingTests(unittest.TestCase):
         try:
             self.assertTrue(restored.config()["projects"][0]["directory_managed"])
             restored.sync_data(source_data([detail(), detail("future")]), metadata(), trust="live")
-            result = restored.analyze("2026-10-01", "2026-10-31", project, availability_mode="all")
+            result = restored.analyze("2026-10-01", "2026-10-31", project)
             self.assertEqual(result["summary"]["record_count"], 2)
         finally:
             restored.close()

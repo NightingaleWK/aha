@@ -24,10 +24,9 @@ Windows 的临时目录可能含 `RUNNER~1` 等8.3短名，而恢复接口及后
 | --- | --- |
 | 原生来源/金额/元数据 | test_codex_sessions、test_native_sync、test_session_meta，覆盖增量读取、取消、档案、去重、精确金额与历史 |
 | 台账/修订/覆盖/核对 | test_storage、test_storage_helpers；重复导入、改价、备份冲突、重建别名、needs_review、源清理后本地保留 |
-| 本地查询/归属 | test_analysis、test_time_ranges、test_projects；秒/分钟/日/月分段、一次取钟、部分汇总A政策、游标与revision绑定、聚合精确、未归属、目录最长匹配、人工覆盖 |
-| 占用/报销 | test_claims、test_batches、test_claim_concurrency；跨连接/进程竞争、冻结成员、换版回滚、别名修订、防重复报销、原包SHA |
+| 本地查询/归属 | test_analysis、test_time_ranges、test_projects；秒/分钟/日/月分段、一次取钟、待核对和缺价覆盖、游标与revision绑定、聚合精确、未归属、目录最长匹配、人工覆盖 |
+| 旧账本与历史原包 | test_migrations、test_backup、test_http_backup。逐版本升级、回退、冻结成员与原包 SHA256 |
 | 新库/重建 | test_migrations、test_rebuild_trial_data；拒绝旧库、保全/回滚、受保护源与未知文件阻断、历史精确提取 |
-| 材料 | test_evidence 和 test_time_ranges 覆盖全范围流式输出、BOM、公式与 HTML 保护、manifest 5、旧原包、冻结范围、隐私和金额 |
 | 运行/HTTP | test_instance、test_http、test_http_cli、test_tray_windows；跨进程运行权、启动同步去重、job真实终态、Cookie/Origin/CSRF、旧预览409、请求/同步清理、退出重启和原生托盘 |
 
 失败测试必须检查持久状态、旧成功时间和文件，不能只看返回值。并发不能只用一个线程内的锁代替独立连接/进程。复用合成夹具，资源显式关闭，私有源/包/截图留 Git 外。
@@ -36,7 +35,7 @@ Windows 的临时目录可能含 `RUNNER~1` 等8.3短名，而恢复接口及后
 
 性能用 [benchmark_ledger.py](../../../scripts/benchmark_ledger.py) 的固定seed百万/千万样本，记录机器、物理存储、预热/样本、P95、进程冷启动定义、RSS、固定来源窗口和真实导出校验。fast-seed仅用于建夹具，恢复生产索引/参数并抽样全projection验证后再查询；不能将 tmpfs预跑当物理盘结果，不能清全机缓存模拟冷启动。
 
-Windows每版先验证Directory的真实EXE、HTTP/页面资源、业务材料和退出，再构建并独立验证OneFile；`--directory-verified` 不能代替已执行的目录包验证。按用户确认的 [发布合同](./release-contract.md)，首次发布完成本机全面验收，以后每版自动检查，涉及托盘、Excel、打印的改动追加相应本机专项，构建运行时或配方改变时重新全面验收。回执与实际相关指纹绑定，失效或未执行的专项不得放行。重建、成品、正式发布和真实报销各自留证；业务断言见 [主契约](./usage-evidence-contract.md)。
+Windows每版先验证Directory的真实EXE、HTTP/页面资源、统计、备份和退出，再构建并独立验证OneFile；`--directory-verified` 不能代替已执行的目录包验证。按用户确认的 [发布合同](./release-contract.md)，首次发布完成本机全面验收，以后每版自动检查，涉及托盘或旧材料兼容的改动追加原生托盘、Excel 和打印等适用专项，构建运行时或配方改变时重新全面验收。回执与实际相关指纹绑定，失效或未执行的专项不得放行。重建、成品、正式发布和真实报销各自留证；业务断言见 [主契约](./usage-evidence-contract.md)。
 
 ## 交付与临时文件收尾
 

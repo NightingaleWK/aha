@@ -11,10 +11,11 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy_billing_fixtures import archive_usage
 from test_migrations import downgrade_to_schema_six
-from test_storage_helpers import claim, detail, metadata, source_data
+from test_storage_helpers import detail, metadata, source_data
 
-from aha import backup, batches, ledger, migrations
+from aha import backup, ledger, migrations
 from aha.decimal_sql import register
 from aha.domain import AppError, canonical_bytes, content_hash, record_key, row_fingerprint
 from aha.storage import Store
@@ -29,7 +30,7 @@ def legacy_fixture(root: Path, *, missing: bool = False) -> dict:
         migrations.initialize_monthly(connection)
         migrations.initialize_source_observations(connection)
         migrations.initialize_query_indexes(connection)
-        batches.initialize_schema(connection)
+        migrations.initialize_reimbursement_archive(connection)
         connection.execute("PRAGMA user_version=3")
         now = "2026-10-28T00:00:00+00:00"
         connection.execute(
@@ -180,10 +181,7 @@ class AssignmentMigrationTests(unittest.TestCase):
             store = Store(root)
             try:
                 store.sync_data(source_data(), metadata(), trust="live")
-                batch = store.create_batch(
-                    store.analyze("2026-10-26", "2026-10-26"), claim(), "old-frozen"
-                )
-                original, _ = store.download(batch["id"], batch["version"])
+                _, (original,) = archive_usage(store)
                 original_bytes = original.read_bytes()
             finally:
                 store.close()
@@ -211,10 +209,10 @@ class AssignmentMigrationTests(unittest.TestCase):
                 with self.subTest(path=path.name):
                     upgraded = Store(path)
                     try:
-                        copy, _ = upgraded.download(batch["id"], batch["version"])
+                        copy = upgraded.data_dir / "packages" / original.name
                         self.assertEqual(copy.read_bytes(), original_bytes)
                         analysis = upgraded.analyze(
-                            "2026-10-26", "2026-10-26", availability_mode="all"
+                            "2026-10-26", "2026-10-26"
                         )
                         self.assertEqual(analysis["summary"]["total_cost_usd"], "0.1234567")
                         self.assertEqual(

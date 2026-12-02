@@ -32,10 +32,9 @@ window.AhaForms = (() => {
     constructor(select) {
       this.select = select;
       this.label = labelText(select);
-      this.segmented = select.dataset.control === "segmented";
       this.searchable = select.dataset.searchable === "true";
       this.id = `form-control-${++nextId}`;
-      this.root = element("span", `form-control${this.segmented ? " form-segmented" : ""}`);
+      this.root = element("span", "form-control");
       this.abort = new AbortController();
       this.focusedIndex = -1;
       this.previousHidden = select.hidden;
@@ -45,62 +44,56 @@ window.AhaForms = (() => {
       select.setAttribute("aria-hidden", "true");
       select.tabIndex = -1;
       select.after(this.root);
-      if (this.segmented) {
-        this.root.setAttribute("role", "radiogroup");
-        this.root.setAttribute("aria-label", this.label);
-        this.root.addEventListener("keydown", (event) => this.segmentKey(event), {signal: this.abort.signal});
-      } else {
-        this.trigger = element("button", "form-select-trigger");
-        this.trigger.type = "button";
-        this.trigger.setAttribute("role", "combobox");
-        this.trigger.setAttribute("aria-haspopup", "listbox");
-        this.trigger.setAttribute("aria-controls", `${this.id}-list`);
-        this.trigger.setAttribute("aria-expanded", "false");
-        this.value = element("span", "form-select-value");
-        const arrow = element("span", "control-chevron", "⌄"); arrow.setAttribute("aria-hidden", "true");
-        this.trigger.append(this.value, arrow);
-        this.popup = element("div", "form-select-popup");
-        this.popup.hidden = true;
-        this.popup.setAttribute("popover", "manual");
-        if (this.searchable) {
-          this.search = element("input", "form-select-search");
-          this.search.type = "search";
-          this.search.placeholder = "搜索项目…";
-          this.search.autocomplete = "off";
-          this.search.setAttribute("role", "combobox");
-          this.search.setAttribute("aria-label", `搜索${this.label}`);
-          this.search.setAttribute("aria-controls", `${this.id}-list`);
-          this.search.setAttribute("aria-expanded", "true");
-          this.search.setAttribute("aria-autocomplete", "list");
-          this.search.addEventListener("input", () => { this.focusedIndex = -1; this.renderOptions(); }, {signal: this.abort.signal});
-          this.popup.append(this.search);
-        }
-        this.list = element("div", "form-select-list");
-        this.list.id = `${this.id}-list`;
-        this.list.setAttribute("role", "listbox");
-        this.list.setAttribute("aria-label", this.label);
-        this.empty = element("p", "form-select-empty", this.searchable ? "没有匹配的项目" : "暂无可选项");
-        this.empty.setAttribute("role", "status"); this.empty.hidden = true;
-        this.popup.append(this.list, this.empty);
-        this.root.append(this.trigger, this.popup);
-        this.trigger.addEventListener("click", (event) => { event.preventDefault(); this.opened ? this.close() : this.open(); }, {signal: this.abort.signal});
-        this.root.addEventListener("keydown", (event) => this.keydown(event), {signal: this.abort.signal});
-        this.list.addEventListener("pointerdown", (event) => event.preventDefault(), {signal: this.abort.signal});
-        this.list.addEventListener("click", (event) => {
-          const option = event.target.closest("[data-option-index]");
-          if (option && this.list.contains(option)) { event.preventDefault(); this.choose(Number(option.dataset.optionIndex)); }
+      this.trigger = element("button", "form-select-trigger");
+      this.trigger.type = "button";
+      this.trigger.setAttribute("role", "combobox");
+      this.trigger.setAttribute("aria-haspopup", "listbox");
+      this.trigger.setAttribute("aria-controls", `${this.id}-list`);
+      this.trigger.setAttribute("aria-expanded", "false");
+      this.value = element("span", "form-select-value");
+      const arrow = element("span", "control-chevron", "⌄"); arrow.setAttribute("aria-hidden", "true");
+      this.trigger.append(this.value, arrow);
+      this.popup = element("div", "form-select-popup");
+      this.popup.hidden = true;
+      this.popup.setAttribute("popover", "manual");
+      if (this.searchable) {
+        this.search = element("input", "form-select-search");
+        this.search.type = "search";
+        this.search.placeholder = "搜索项目…";
+        this.search.autocomplete = "off";
+        this.search.setAttribute("role", "combobox");
+        this.search.setAttribute("aria-label", `搜索${this.label}`);
+        this.search.setAttribute("aria-controls", `${this.id}-list`);
+        this.search.setAttribute("aria-expanded", "true");
+        this.search.setAttribute("aria-autocomplete", "list");
+        this.search.addEventListener("input", () => { this.focusedIndex = -1; this.renderOptions(); }, {signal: this.abort.signal});
+        this.popup.append(this.search);
+      }
+      this.list = element("div", "form-select-list");
+      this.list.id = `${this.id}-list`;
+      this.list.setAttribute("role", "listbox");
+      this.list.setAttribute("aria-label", this.label);
+      this.empty = element("p", "form-select-empty", this.searchable ? "没有匹配的项目" : "暂无可选项");
+      this.empty.setAttribute("role", "status"); this.empty.hidden = true;
+      this.popup.append(this.list, this.empty);
+      this.root.append(this.trigger, this.popup);
+      this.trigger.addEventListener("click", (event) => { event.preventDefault(); this.opened ? this.close() : this.open(); }, {signal: this.abort.signal});
+      this.root.addEventListener("keydown", (event) => this.keydown(event), {signal: this.abort.signal});
+      this.list.addEventListener("pointerdown", (event) => event.preventDefault(), {signal: this.abort.signal});
+      this.list.addEventListener("click", (event) => {
+        const option = event.target.closest("[data-option-index]");
+        if (option && this.list.contains(option)) { event.preventDefault(); this.choose(Number(option.dataset.optionIndex)); }
+      }, {signal: this.abort.signal});
+      for (const label of select.labels) {
+        if (label.control !== select) continue;
+        label.addEventListener("click", (event) => {
+          if (event.composedPath().includes(this.root)) return;
+          event.preventDefault(); this.trigger.focus();
         }, {signal: this.abort.signal});
-        for (const label of select.labels) {
-          if (label.control !== select) continue;
-          label.addEventListener("click", (event) => {
-            if (event.composedPath().includes(this.root)) return;
-            event.preventDefault(); this.trigger.focus();
-          }, {signal: this.abort.signal});
-        }
       }
       select.addEventListener("change", () => this.sync(), {signal: this.abort.signal});
       select.addEventListener("invalid", () => {
-        this.sync(); (this.trigger || this.root.querySelector("button:not(:disabled)"))?.focus();
+        this.sync(); this.trigger.focus();
       }, {signal: this.abort.signal});
       this.observer = new MutationObserver(() => this.sync());
       this.observer.observe(select, {childList: true, subtree: true, characterData: true,
@@ -111,30 +104,6 @@ window.AhaForms = (() => {
       const select = this.select;
       this.root.classList.toggle("is-disabled", select.disabled);
       this.root.setAttribute("aria-disabled", String(select.disabled));
-      if (this.segmented) {
-        const focusedValue = this.root.contains(document.activeElement) ? document.activeElement.dataset.value : null;
-        const signature = JSON.stringify([...select.options].map((option) => [option.value, option.label, option.hidden]));
-        const changed = signature !== this.segmentSignature;
-        if (changed) {
-          this.segmentSignature = signature; this.root.replaceChildren();
-          for (const option of select.options) {
-            const index = option.index;
-            const button = element("button", "form-segment", option.label);
-            button.type = "button"; button.dataset.value = option.value;
-            button.setAttribute("role", "radio");
-            button.addEventListener("click", (event) => { event.preventDefault(); this.choose(index); });
-            this.root.append(button);
-          }
-        }
-        [...this.root.children].forEach((button, index) => {
-          const option = select.options[index];
-          button.setAttribute("aria-checked", String(option.selected));
-          button.disabled = select.disabled || optionDisabled(option);
-          button.hidden = option.hidden; button.tabIndex = option.selected ? 0 : -1;
-        });
-        if (changed && focusedValue !== null) [...this.root.children].find((button) => button.dataset.value === focusedValue)?.focus();
-        return;
-      }
       const selected = select.options[select.selectedIndex];
       this.value.textContent = selected?.label || "请选择";
       this.trigger.title = selected?.label || "";
@@ -156,18 +125,6 @@ window.AhaForms = (() => {
       this.close(true);
       this.sync();
       if (changed) this.select.dispatchEvent(new Event("change", {bubbles: true}));
-    }
-    segmentKey(event) {
-      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key) || this.select.disabled) return;
-      event.preventDefault();
-      const options = [...this.select.options].filter((option) => !option.hidden && !optionDisabled(option));
-      if (!options.length) return;
-      let index = options.findIndex((option) => option.selected);
-      if (event.key === "Home") index = 0;
-      else if (event.key === "End") index = options.length - 1;
-      else index = (index + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -1 : 1) + options.length) % options.length;
-      this.choose(options[index].index);
-      this.root.querySelector('[aria-checked="true"]')?.focus();
     }
     renderOptions() {
       const query = (this.search?.value || "").trim().toLocaleLowerCase("zh-CN");
@@ -221,7 +178,7 @@ window.AhaForms = (() => {
       this.list.querySelector(".is-focused")?.scrollIntoView({block: "nearest"});
     }
     close(returnFocus = false) {
-      if (this.segmented || !this.opened) return;
+      if (!this.opened) return;
       this.opened = false;
       if (this.popup.hidePopover && this.popup.matches(":popover-open")) this.popup.hidePopover();
       this.popup.hidden = true;

@@ -7,7 +7,7 @@ import re
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
-from . import claims, ledger
+from . import ledger
 from .codex_sessions import _timestamp
 from .decimal_sql import DecimalSum
 from .domain import AppError, content_hash, parse_date
@@ -35,9 +35,6 @@ _SAME_COST = """(
 _MATCH_FIELDS = (
     "session_id", "model", "request_count", "fresh_input_tokens", "output_tokens",
     "cache_read_tokens", "cache_creation_tokens",
-)
-_ARCHIVED_NATIVE_OVERLAP = claims.archived_claim_lookup(
-    "n.day", "n.model", "n.pricing_model", "n.version_id"
 )
 
 
@@ -87,9 +84,6 @@ _MATCH_CASES = f"""
       AND ({_match_fields("n")})=({_match_fields("h")})
       AND ({_SAME_COST} OR (
           h.availability_state='available'
-          AND NOT EXISTS (SELECT 1 FROM usage_claims u WHERE u.record_key=h.record_key)
-          AND NOT EXISTS (SELECT 1 FROM usage_claims u WHERE u.semantic_key=h.semantic_key)
-          AND NOT EXISTS ({_ARCHIVED_NATIVE_OVERLAP})
           AND NOT EXISTS (
               SELECT 1 FROM reconciliation_cases other
               WHERE other.coverage_key IN (h.coverage_key,n.coverage_key) AND other.state='open'
@@ -115,7 +109,6 @@ _MATCH_CASES = f"""
           WHERE other.record_key IN (n.record_key,h.record_key) AND other.state='open'
             AND other.id!=c.id AND other.type!='directory'
       )
-      AND NOT EXISTS (SELECT 1 FROM usage_claims u WHERE u.record_key=n.record_key)
       AND EXISTS (
           SELECT 1 FROM codex_event_evidence event
           WHERE event.version_id=n.version_id
@@ -313,16 +306,25 @@ def reconciliation_page(
         version = content_hash(store.revisions(connection))
         query_hash = content_hash([normalized, version])
         position = _after(cursor, query_hash)
+        # Count before pagination using one reference to the eligibility query.
+        # SQLite can exceed its subquery depth limit by expanding it twice.
         rows = connection.execute(query + """
-        , totals AS (
-            SELECT COUNT(*) AS total,COUNT(candidate_version) AS eligible_count FROM filtered_cases
-        ), page AS (
-            SELECT * FROM filtered_cases WHERE position>? ORDER BY position LIMIT ?
+        , measured AS (
+            SELECT c.*,COUNT(*) OVER () AS total,
+                   COUNT(candidate_version) OVER () AS eligible_count
+            FROM filtered_cases c
         )
-        SELECT page.*,totals.*,s.name AS source_name
-        FROM totals LEFT JOIN page ON 1 LEFT JOIN source_profiles s ON s.id=page.source_id
-        ORDER BY page.position
+        SELECT m.*,s.name AS source_name
+        FROM measured m LEFT JOIN source_profiles s ON s.id=m.source_id
+        WHERE m.position>? ORDER BY m.position LIMIT ?
         """, [*params, position, size + 1]).fetchall()
+        total = eligible_count = 0
+        if rows:
+            total, eligible_count = rows[0]["total"], rows[0]["eligible_count"]
+        elif position:
+            total, eligible_count = connection.execute(query + """
+                SELECT COUNT(*),COUNT(candidate_version) FROM filtered_cases
+            """, params).fetchone()
         sources = [
             dict(row) for row in connection.execute("""
             SELECT c.source_id AS id,COALESCE(s.name,c.source_id) AS name
@@ -339,10 +341,10 @@ def reconciliation_page(
                 )},
                 "batch_eligible": row["candidate_version"] is not None,
             }
-            for row in rows[:size] if row["id"] is not None
+            for row in rows[:size]
         ],
-        "total": rows[0]["total"],
-        "eligible_count": rows[0]["eligible_count"],
+        "total": total,
+        "eligible_count": eligible_count,
         "next_cursor": f"{query_hash}-{rows[size - 1]['position']}" if len(rows) > size else None,
         "version": version,
         "sources": sources,

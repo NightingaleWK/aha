@@ -2,7 +2,7 @@
 
 ## 1. 范围与目标
 
-修改项目、记录归属、目录依据、批量分配、应用库升级或费用覆盖说明时阅读。aha 的主流程为**消费留存 → 逐笔归属 → 项目核算 → 冻结报销证据**。每条可统计消费最多有一个生效项目，未确定项是必须便于处理的待办；目录发现率不是完成指标。
+修改项目、记录归属、目录依据、批量分配、应用库升级或费用覆盖说明时阅读。aha 的主流程为**消费留存 → 逐笔归属 → 用量和参考费用分析**。每条可统计消费最多有一个生效项目，未确定项是必须便于处理的待办；目录发现率不是完成指标。
 
 同一时间和可用性口径下，各项目与未归属明细合计等于全部可统计用量。金额和 Token 使用实际成员精确核算。
 
@@ -22,7 +22,7 @@ Store.assign_keys(keys, project_id) / Store.assign_sessions(session_ids, project
 - `associations.py`：本地工作清单、筛选、旧模式影响预览、原子应用和审核。
 - `project_links.py`：已接受逐条关系、会话默认及目录匹配的共享规则。
 - `projects.py`：项目 UUID/目录配置、内容指纹人工例外；Store 保持薄门面。
-- `ledger.py`：归属查询投影、可用性和精确日/月统计；`queries/batches/evidence` 负责项目选择与冻结。
+- `ledger.py`：归属投影、已核实状态和精确日/月统计。`queries.py` 负责项目范围、趋势和分页。
 - schema 3 到 4 迁移增加 `record_project_links`、`session_project_bindings`、`project_assignment_events`；schema3 DDL 独立保留为正式兼容定义。
 
 ## 3. 数据与请求合同
@@ -33,7 +33,7 @@ Store.assign_keys(keys, project_id) / Store.assign_sessions(session_ids, project
 
 目录和会话是识别/批量辅助，业务身份沿用 aha 项目 UUID 与 canonical 消费 key。已有人工 override 不根据数量推断成整会话意图；费用内容修订仍走原核对和指纹规则。显式采用相反目录候选可重新判断其自动目录关系；未纳管旧模式保留有效逐条例外，命中已确认目录整体规则时按第8节统一归属。
 
-确认两key为同一消费时，双方不同非空项目仍需核对；只有一方已有项目时保留唯一已知关系到canonical，记录identity_confirmation依据/审计，不将候选override原内容hash硬套到canonical，也不跳过费用修订或占用核对。清除逐条例外和解除整会话未来默认是两种不同操作，文案和权威写入必须对应。
+确认两key为同一消费时，双方不同非空项目仍需核对；只有一方已有项目时保留唯一已知关系到canonical，记录identity_confirmation依据/审计，不将候选override原内容hash硬套到canonical，也不跳过费用修订或身份核对。清除逐条例外和解除整会话未来默认是两种不同操作，文案和权威写入必须对应。
 
 旧模式普通保存保留已确认历史。目录整体保存先预览影响并明确确认，再原子绑定目录及已有成员。整会话处理覆盖全部现存有效明细，后续新增共享会话依据。
 
@@ -45,7 +45,7 @@ Store.assign_keys(keys, project_id) / Store.assign_sessions(session_ids, project
 | --- | --- |
 | `POST /api/projects/preview` | `{project_id?,name,description,directories}`，一致快照预览目录整体保存，含零记录目录 |
 | `POST /api/projects/apply` | `{preview_id,idempotency_key}`，原子保存项目、目录所有权、模式和全部有依据历史 |
-| `GET /api/project-associations` | 三修订号、summary、projects、按原因/目录分组；项目参考成本为已核实 available+claimed，pending 单列 |
+| `GET /api/project-associations` | 数据与归属修订号、summary、projects、按原因/目录分组；项目参考成本为已核实逐笔事实，pending 单列 |
 | `GET /api/project-associations/records` | `project_id/start_date/end_date/directory/session_id/reason`、cursor、size1–200；event_time/record_key keyset |
 | `POST /api/project-associations/preview` | `action=assign|recover|reclassify`、filters、keys 或 session_ids；assign 需目标 project_id，可 bind_sessions |
 | `POST /api/project-associations/apply` | `preview_id/reason/idempotency_key`；原子应用并返回实际计数与新修订 |
@@ -54,7 +54,7 @@ keys/session_ids 互斥；都空表示全部符合 filters 的成员，不是当
 
 目录/原因过滤的记录读取和所有依赖这些依据的预览均要求完整元数据；不足时拒绝而非把字典外当missing。明确指定会话/记录可先聚焦其依据；普通分页补查当前页会话。状态分组省略未检查会话并标部分，全局待归属统计仍完整保留，不能将未检查当作已处理或实际缺日志。
 
-预览只保留规范请求、三修订号与成员/元数据/规则摘要，不保存全体事实数组；最多24份，10分钟过期。提交在同一写事务中重查并冻结临时关系选择，更新关联、审核事件及受影响日/月投影，再推进分类 revision。响应丢失先查持久幂等重放，不因预览过期或进程重启重复应用。原事实/消费版本、claims、coverage 决策及旧原包保持。
+预览只保留规范请求、数据修订、归属修订和成员／元数据／规则摘要，不保存全体事实数组；最多24份，10分钟过期。提交在同一写事务中重查并冻结临时关系选择，更新关联、审核事件及受影响日/月投影，再推进分类 revision。响应丢失先查持久幂等重放，不因预览过期或进程重启重复应用。保全原事实、消费版本、核对决定和旧报销原包。
 
 ### 历史目录恢复
 
@@ -62,19 +62,19 @@ keys/session_ids 互斥；都空表示全部符合 filters 的成员，不是当
 
 新机已经 matched 但未绑项目的记录留在普通待归属集合，不混入“恢复旧目录”数量。唯一历史目录无项目规则时只恢复依据，仍待分配。一般工作/日报/临时目录不自动归某项目；无证据项可以批量人工确认。
 
-### 项目统计与冻结说明
+### 项目统计与覆盖说明
 
-analysis.assignment_coverage 说明同一期间未归属明细数量和精确金额。summary_complete 独立表达待核对情况。目标报销使用同一个占用豁免范围。
+analysis.assignment_coverage 说明同一期间未归属明细数量和精确金额。summary_complete 独立表达待核对情况。
 
-页面可显示待归属金额。新分享材料仅带覆盖状态/计数，不能带未归属金额、其他项目、目录或完整未归属明细。确定项目成员仍可正常报销，不因同期其他记录未归属而全局阻断。
+页面可显示待归属金额。项目合计按已经确认的归属计算，待归属金额另行说明。
 
-覆盖对象跟随当次成功预览冻结，贯通 batch/详情/current/frozen/manifest/HTML。当前修订即使成员 business_hash 未变，只要完整规范化覆盖对象变化也需生成新版本；真正无变化仍复用。成员 identity/hash 算法保持。旧 frozen 缺字段为 null/未知，不能按当前库补；重下载旧 ZIP 仍为原字节。
+覆盖对象来自当次成功分析。归属或数据修订改变后，以当前范围重新查询统计。历史报销的覆盖元数据随起初保存的 ZIP 保全。
 
 ### 升级与完整恢复
 
-Store 打开旧 schema 3 至 5 会先生成并校验完整回退备份，再在同一事务迁移。逐笔事实、归属及冻结材料随台账保留。
+Store 打开旧 schema 3 至 7 会先生成并校验完整回退备份，再在同一事务迁移。逐笔事实、归属及冻结材料随台账保留。
 
-备份按对应 schema 3 至 6 的生产 DDL 校验。旧完整包在独立恢复 staging 内迁移到 schema 6。内部用量投影版本仍为 23。
+备份按对应 schema 3 至 8 的生产 DDL 校验。旧完整包在独立恢复 staging 内迁移到 schema 8。内部用量投影版本仍为 23。
 
 ## 4. 校验与错误矩阵
 
@@ -85,7 +85,7 @@ Store 打开旧 schema 3 至 5 会先生成并校验完整回退备份，再在�
 | 目录/原因判断所需元数据未完整检查 | assignment_metadata_limit，409；精确聚焦或缩小会话，不将字典外当missing或误清原归属 |
 | 游标依赖筛选或修订变化 | invalid_cursor，重新查询 |
 | 预览未知/进程重启且无已提交重放 | association_preview_required |
-| 时间过期、三修订号或成员/依据摘要变化 | association_preview_expired，409，无部分应用 |
+| 时间过期、数据与归属修订号或成员/依据摘要变化 | association_preview_expired，409，无部分应用 |
 | 同幂等 key 不同请求 | idempotency_conflict，已提交同请求原样重放 |
 | 多历史目录/无依据/曾否决 | 保持待归属/需核对，不按时间或名称猜测 |
 | schema3 结构/包损坏、升级失败 | 安全拒绝/事务回滚，原资料与恢复副本保留 |
@@ -100,7 +100,7 @@ Store 打开旧 schema 3 至 5 会先生成并校验完整回退备份，再在�
 
 - `test_associations`：旧missing与本机matched无规则混合、唯一/多候选、全筛选80条跨页、整会话展开与未来继承、例外优先、普通保存与显式追溯、失效/回滚/幂等、汇总完整粒度与守恒。
 - `test_assignment_migration/test_backup/test_migrations`：独立schema3夹具、包含WAL/原包的保护副本、成功迁移/坏DDL拒绝/失败回滚、旧包新目录恢复及归档SHA不变。
-- test_assignment_coverage、test_evidence 和 test_time_ranges 核对逐笔费用守恒、目标豁免、修订和旧 ZIP。
+- test_assignment_coverage 和 test_time_ranges 核对逐笔用量、分项目精确费用和部分日。旧 ZIP 的完整性使用 test_backup 验证。
 - `test_http/web_state`与原生浏览器：真实请求、动态项目、跨页/整会话、关闭/迟到成功409断连、已保存刷新失败重试、键盘焦点与窄窗口；Directory/OneFile与真实一致副本分别留证。
 - 真实资料回归必须核对“有效项目归属数量/金额与逐笔关系”，不能只证明与接续前一样；接续前本来就失效的目录也必须被识别并恢复。
 
@@ -127,11 +127,11 @@ store.apply_associations(preview["preview_id"], reason, idempotency_key)
 
 ### 签名与数据合同
 
-`Store.preview_project_binding(draft)`、`Store.apply_project_binding(preview_id, idempotency_key)` 位于目录领域模块，HTTP统一经过Store门面和原鉴权。draft仅含可选project_id、name、description、directories；每项目最多200目录。预览返回稳定目标project、summary、directories、changes、transfers、warnings及三修订号；金额始终十进制字符串。changes按原项目→目标项目聚合，summary含detail_count/session_count/total_cost_usd/changed_count/already_assigned_count/claimed_count/pending_count/recovered_sessions。零记录允许绑定。
+`Store.preview_project_binding(draft)`、`Store.apply_project_binding(preview_id, idempotency_key)` 位于目录领域模块，HTTP统一经过Store门面和原鉴权。draft仅含可选project_id、name、description、directories；每项目最多200目录。预览返回稳定目标project、summary、directories、changes、transfers、warnings及数据与归属修订号；金额始终十进制字符串。changes按原项目→目标项目聚合，summary含detail_count/session_count/total_cost_usd/changed_count/already_assigned_count/pending_count/recovered_sessions。零记录允许绑定。
 
 settings键`directory_assignment_policy`存`{"version":1,"projects":["项目UUID"]}`；配置中每个项目返回directory_managed布尔值。schema4无DDL改变，旧备份无设置视为未纳管。逐笔关系basis=`directory_binding`留存依据，审计保留旧项目和确认操作；不能删除历史审核来冒充从来没有人工例外。
 
-确认在一个写事务内核对预览三修订号、期限、规则／成员／元数据／旧例外摘要，冻结选择，再更新项目配置、同目录转移双方、模式、必要历史元数据、override和相反会话默认、持久成员、日/月统计与幂等结果。原事实、版本、claims、coverage和旧原包不改。取消或任一失败全部不生效。响应丢失先查持久幂等，即使重启／缓存过期仍可重放已成功结果。
+确认在一个写事务内核对预览数据与归属修订号、期限、规则／成员／元数据／旧例外摘要，冻结选择，再更新项目配置、同目录转移双方、模式、必要历史元数据、override和相反会话默认、持久成员、日/月统计与幂等结果。保全原事实、版本、核对记录及旧报销原包。取消或任一失败全部不生效。响应丢失先查持久幂等，即使重启／缓存过期仍可重放已成功结果。
 
 ### 目录与持续识别
 
@@ -178,7 +178,7 @@ store.apply_project_binding(preview["preview_id"], idempotency_key)
 
 ### 范围
 
-项目管理的工作目录清单和新建／编辑项目的目录候选共用 [项目目录视图](../../../src/aha/project_directories.py)。用量、费用、历史查询、已确认归属、报销占用和冻结原包继续使用台账事实。
+项目管理的工作目录清单和新建／编辑项目的目录候选共用 [项目目录视图](../../../src/aha/project_directories.py)。用量、费用和历史查询使用已核实的台账事实和有效归属。
 
 ### 签名
 
@@ -194,7 +194,7 @@ settings["project_directory_visibility"] = {"revision": int, "hidden": {规范�
 
 ### 持久化与资格
 
-- 缺省设置为版本 0、空映射。完整备份随库保留，使用现有 schema 和备份格式。保存成功只提交该设置，分析、归属与占用修订以及对应预览身份保持有效。
+- 缺省设置为版本 0、空映射。完整备份随库保留，使用现有 schema 和备份格式。保存成功只提交该设置，分析与归属修订以及对应预览身份保持有效。
 - 按 `canonical_path` 合并等价目录和会话数，完整路径的显示设置独立于父子路径。会话目录来自已匹配的 `sessions.cwd`。可见目录应用隐藏后最多显示 1,000 项，并带截断标记。已隐藏设置与项目已配置目录独立读取，便于恢复缺少会话的路径及编辑既有项目。
 - 所有隐藏请求在同一写事务内核对当前项目目录规则和存在的目录。项目父目录覆盖的路径也属于项目。显式绑定或上级绑定使目录正常显示，已有隐藏设置仍可清除。解除归属后继续应用仍保存的设置。
 - 读写沿用认证、同源和 CSRF 边界。路径数组支持 1 至 1,000 项和既有绝对路径校验，整体沿用 2 MiB JSON 上限。单次成功更新最多推进一次显示修订，已满足当前状态且仍符合资格的重试返回零变化。

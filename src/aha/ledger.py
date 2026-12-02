@@ -9,8 +9,15 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from . import claims
-from .domain import BEIJING, AppError, content_hash, fresh_input, record_key, row_fingerprint
+from .domain import (
+    BEIJING,
+    AppError,
+    content_hash,
+    fresh_input,
+    integer_value,
+    record_key,
+    row_fingerprint,
+)
 
 if TYPE_CHECKING:
     from .storage import Store
@@ -28,11 +35,21 @@ METRICS = (
 def record_projection(row: dict[str, Any], kind: str) -> dict[str, Any]:
     if kind != "detail":
         raise AppError("invalid_grain", "只接收逐笔用量。")
-    event_time = int(row["created_at"])
+    event_time = integer_value(row["created_at"])
     day = datetime.fromtimestamp(event_time, BEIJING).date().isoformat()
-    enriched = {**row, "date": day}
-    member = claims.member_from_row(enriched, kind)
     fresh = fresh_input(row)
+    output = integer_value(row["output_tokens"])
+    cache_read = integer_value(row["cache_read_tokens"])
+    cache_creation = integer_value(row["cache_creation_tokens"])
+    source = [row["app_type"], row["data_source"], row["provider_id"]]
+    semantic = None
+    if row.get("session_id") and row["data_source"] != "codex_native":
+        # Preserve the historical identity for legacy records. Native events have
+        # their own explicit identities even when their counts and seconds match.
+        semantic = content_hash([
+            *source, row["session_id"], event_time, row["model"],
+            fresh, output, cache_read, cache_creation,
+        ])
     coverage = [
         day, row["app_type"], row["provider_id"], row["model"],
         row.get("request_model") or "", row.get("pricing_model") or "",
@@ -46,20 +63,18 @@ def record_projection(row: dict[str, Any], kind: str) -> dict[str, Any]:
         "content_hash": row_fingerprint(row, kind),
         "day": day,
         "event_time": event_time,
-        "scope_key": claims.scope_key(member),
-        "semantic_key": claims.semantic_key(member),
+        "scope_key": content_hash([*source, day, row["model"]]),
+        "semantic_key": semantic,
         "coverage_key": content_hash(coverage),
         "model": row["model"],
         "pricing_model": row.get("pricing_model") or row["model"],
         "session_id": row.get("session_id"),
         "request_count": str(row.get("request_count", 1)),
         "fresh_input_tokens": str(fresh),
-        "output_tokens": str(row["output_tokens"]),
-        "cache_read_tokens": str(row["cache_read_tokens"]),
-        "cache_creation_tokens": str(row["cache_creation_tokens"]),
-        "total_tokens": str(
-            fresh + row["output_tokens"] + row["cache_read_tokens"] + row["cache_creation_tokens"]
-        ),
+        "output_tokens": str(output),
+        "cache_read_tokens": str(cache_read),
+        "cache_creation_tokens": str(cache_creation),
+        "total_tokens": str(fresh + output + cache_read + cache_creation),
         "total_cost_usd": row["total_cost_usd"],
     }
 
@@ -96,6 +111,36 @@ def historical_detail_overlap(
     """, (projection["session_id"], projection["day"], projection["model"],
           projection["event_time"])).fetchone()
     return records, same_session is not None
+
+
+def review_native_history_overlap(
+    connection: sqlite3.Connection,
+    payload: dict[str, Any],
+    projection: dict[str, Any],
+    source_id: str,
+    paired_seconds: Iterable[int] = (),
+) -> bool:
+    """Open the ordinary review item when saved legacy detail may overlap."""
+    details, session = historical_detail_overlap(connection, payload, projection, paired_seconds)
+    if not details and not session:
+        return False
+    info = {
+        "date": projection["day"], "model": projection["model"],
+        "candidate_summary": reconciliation_usage_summary(payload),
+    }
+    key = projection["record_key"]
+    if len(details) == 1:
+        create_case(
+            connection, "identity", "原生明细可能与已入账历史重复，请核对消费身份。",
+            {**info, "other_record_key": details[0]}, key=key, source_id=source_id,
+        )
+    else:
+        create_case(
+            connection, "native_overlap",
+            "原生明细可能属于已入账历史，确认独立消费后才会计入合计。",
+            {**info, "pending_reason": "historical_session"}, key=key, source_id=source_id,
+        )
+    return True
 
 
 def canonical_record_key(connection: sqlite3.Connection, key: str) -> str:
@@ -284,7 +329,6 @@ def refresh_availability(connection: sqlite3.Connection, scopes: set[str] | None
     clause = (
         "" if scopes is None else " AND r.scope_key IN (SELECT scope_key FROM temp.work_scopes)"
     )
-    parameters: tuple[Any, ...] = ()
     # Separate the indexed record/coverage probes from the small source-case set.
     # A correlated OR can otherwise scan unrelated revision cases for every fact.
     pending = """(
@@ -296,22 +340,13 @@ def refresh_availability(connection: sqlite3.Connection, scopes: set[str] | None
          (SELECT v.source_id FROM usage_versions v WHERE v.id=r.version_id) IN
           (SELECT source_id FROM reconciliation_cases WHERE type='source' AND state='open'))
         )"""
-    identity = "EXISTS(SELECT 1 FROM usage_claims c WHERE c.record_key=r.record_key)"
-    archived_claim = claims.archived_claim_lookup(
-        "r.day", "r.model", "r.pricing_model", "r.version_id"
-    )
-    overlap = f"""(
-        EXISTS({archived_claim}) OR
-        (r.semantic_key IS NOT NULL AND EXISTS(SELECT 1 FROM usage_claims c
-          WHERE c.semantic_key=r.semantic_key AND c.record_key!=r.record_key))
-        )"""
     connection.execute(
         f"""UPDATE usage_records AS r SET
-        availability_state=CASE WHEN {pending} THEN 'pending' WHEN {identity} THEN 'claimed'
-        WHEN {overlap} THEN 'pending' ELSE 'available' END,
-        usage_reason=CASE WHEN {pending} THEN 'reconciliation' WHEN {identity} THEN 'identity'
-        WHEN {overlap} THEN 'overlap' ELSE '' END WHERE 1=1 {clause}""",
-        parameters,
+        (availability_state,usage_reason)=(SELECT
+          CASE WHEN needs_review THEN 'pending' ELSE 'available' END,
+          CASE WHEN needs_review THEN 'reconciliation' ELSE '' END
+        FROM (SELECT {pending} AS needs_review))
+        WHERE 1=1 {clause}"""
     )
     refresh_daily(connection, scopes)
 
@@ -490,10 +525,6 @@ def _confirm_same_identity(
     adopted_version: int | None = None,
 ) -> set[str]:
     case_id = case["id"]
-    if connection.execute(
-        "SELECT 1 FROM usage_claims WHERE record_key=?", (case["record_key"],)
-    ).fetchone():
-        raise AppError("usage_claimed", "该候选已占用，请先处理原报销。", 409)
     canonical = canonical_record_key(connection, info["other_record_key"])
     if canonical == case["record_key"]:
         raise AppError("invalid_candidate", "消费身份关系已变化，请刷新。", 409)
@@ -693,10 +724,6 @@ def resolve_reconciliation(
             if not row:
                 raise AppError("stale_case", "原生明细已变化，请刷新。", 409)
             if choice == "current":
-                if connection.execute(
-                    "SELECT 1 FROM usage_claims WHERE record_key=?", (case["record_key"],)
-                ).fetchone():
-                    raise AppError("usage_claimed", "该明细已占用，请先处理原报销。", 409)
                 connection.execute(
                     "UPDATE usage_records SET suppressed=1 WHERE record_key=?",
                     (case["record_key"],),

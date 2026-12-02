@@ -2,7 +2,7 @@
 
 ## 1. 范围与触发
 
-修改版本、构建、GitHub工作流、发布说明或发版门禁时阅读。权威产品版本仅在 `src/aha/__init__.py::__version__`；包元数据由setuptools动态读取，页面/HTTP/新材料沿用现有消费者，PE资源从同值生成。历史文档版本和冻结材料不回写。
+修改版本、构建、GitHub工作流、发布说明或发版门禁时阅读。权威产品版本仅在 `src/aha/__init__.py::__version__`；包元数据由setuptools动态读取，页面和 HTTP 读取该值，PE资源从同值生成。历史文档版本和冻结材料不回写。
 
 普通功能PR随代码提供中文变更片段；main合入后Release Please准备发布PR，维护者合并发布PR才决定发版。程序本身仍离线，不新增资料上传或自动安装。
 
@@ -57,7 +57,7 @@ python scripts/release.py stage --candidate FILE [--assets DIR]
 - 构建依赖及实际使用的传递依赖全部固定在 `scripts/requirements-build.txt`。实际运行时摘要包含Python完整patch、SQLite、位数/平台及这些固定构建包的实际版本，排除不随产品打包的QA工具；运行时变化须重新验收，不能只核对配方文件未变。
 - 包版本清单按 `importlib.metadata.version(name)` 的活动provider解析；不能让后枚举的旧egg-info覆盖已安装dist-info，也不能删除主环境元数据来掩盖不一致。PEP660安装可能保留旧的源码egg-info，且`PYTHONPATH=src`会令它成为活动provider；按当前pyproject使用同一固定setuptools正常重新生成egg_info，再核对模块版本、活动provider及成品PE版本一致，不能手改版本或删除缓存伪造通过。
 - Git文本统一LF，发布JSON、Markdown和SHA256SUMS使用显式UTF-8/LF字节写入，避免Windows默认CRLF导致远端校验不一致。专项源码指纹允许规范化文本的CRLF/LF和唯一版本数字，二进制保持原字节；实际资产仍逐字节校验SHA256，不能借源码规范化放宽资产检查。
-- 首次全面本机验收包括Directory、OneFile、浏览器、托盘、Excel及A4打印预览/PDF；以后每版自动验证原生EXE/HTTP/资源/材料/复开/退出。相关代码变化使对应专项失效，构建配方/运行时或未知生产模块变化保守要求全项；仅版本数字可在专项指纹内规范化，不能掩盖其他改动。
+- 首次全面本机验收包括Directory、OneFile、浏览器、托盘、Excel及A4打印预览/PDF；以后每版自动验证原生 EXE、HTTP、资源、统计、备份、复开和退出。相关代码变化使对应专项失效，构建配方/运行时或未知生产模块变化保守要求全项；仅版本数字可在专项指纹内规范化，不能掩盖其他改动。
 - 人工回执可后补到可信main，再恢复同一草稿M；它不改变打包源码。草稿EXE变化使其资产回执失效。CI只校验回执匹配，不声称自己重新执行Office或物理交互。
 - 普通PR及构建只读；PR准备、dispatch及发布job按需要分别授权。不得在不可信源码执行中暴露写令牌，不拼接PR文案为shell，不记录运行凭证。
 - 草稿发现作业 `inspect` 须具有 `contents: write`：GitHub的List releases仅向有push权限的调用方返回草稿，`contents: read`成功返回公开列表不证明已有草稿不存在。写权限只用于可信main或明确审阅的同仓库修复分支上的发布编排；质量/构建仍只读，checkout保持 `persist-credentials: false`。不能用权限更高的连接器查询结果冒充实际job令牌的可见性验证。
@@ -95,7 +95,7 @@ python scripts/release.py stage --candidate FILE [--assets DIR]
 
 ## 6. 必须覆盖的验证
 
-版本/元数据/PE一致及原门禁；多片段、撤销未发布功能、空/缺失/重复及breaking说明；精确M、默认令牌dispatch、HEAD迟到结果；草稿恢复/重复正式版/上传中断；人工指纹规范化、相关变化失效及first资产SHA绑定。原生EXE必须实际执行HTTP、材料和生命周期，不以解析脚本或静态字符串替代。
+版本/元数据/PE一致及原门禁；多片段、撤销未发布功能、空/缺失/重复及breaking说明；精确M、默认令牌dispatch、HEAD迟到结果；草稿恢复/重复正式版/上传中断；人工指纹规范化、相关变化失效及first资产SHA绑定。原生 EXE 必须实际执行 HTTP、统计、备份和生命周期，不以解析脚本或静态字符串替代。
 
 发布PR身份回归使用实际Release Please输出字段和组件分支REST样例，验证准备说明后dispatch最终HEAD、已合并发现/恢复均识别同一身份；错误组件、近似后缀、fork、目标或作者错误时拒绝且不写远端，未合并PR不能被识别为发布候选。
 

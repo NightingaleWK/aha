@@ -279,22 +279,22 @@ def _stats(connection: sqlite3.Connection) -> dict[str, Any]:
 
     summary: dict[str, Any] = {
         "detail_count": count(
-            "SELECT SUM(row_count) FROM monthly_usage_stats WHERE state!='pending'"
+            "SELECT SUM(row_count) FROM monthly_usage_stats WHERE state='available'"
         ),
         "record_count": count(
-            "SELECT integer_sum(record_count) FROM monthly_usage_stats WHERE state!='pending'"
+            "SELECT integer_sum(record_count) FROM monthly_usage_stats WHERE state='available'"
         ),
         "unassigned_detail_count": count(
             "SELECT SUM(row_count) FROM monthly_usage_stats "
-            "WHERE project_id='' AND state!='pending'"
+            "WHERE project_id='' AND state='available'"
         ),
         "unassigned_record_count": count(
             "SELECT integer_sum(record_count) FROM monthly_usage_stats "
-            "WHERE project_id='' AND state!='pending'"
+            "WHERE project_id='' AND state='available'"
         ),
         "unassigned_cost_usd": connection.execute(
             "SELECT decimal_sum(total_cost_usd) FROM monthly_usage_stats "
-            "WHERE project_id='' AND state!='pending'"
+            "WHERE project_id='' AND state='available'"
         ).fetchone()[0]
         or "0",
         "pending_count": count(
@@ -311,11 +311,9 @@ def _status(store: Store, connection: sqlite3.Connection) -> dict[str, Any]:
     project_rows = []
     for project in connection.execute("SELECT id,name FROM projects ORDER BY name,id"):
         aggregate = connection.execute(
-            """SELECT SUM(CASE WHEN state!='pending' THEN row_count ELSE 0 END),
-            integer_sum(CASE WHEN state!='pending' THEN record_count ELSE '0' END),
-            decimal_sum(CASE WHEN state!='pending' THEN total_cost_usd ELSE '0' END),
+            """SELECT SUM(CASE WHEN state='available' THEN row_count ELSE 0 END),
+            integer_sum(CASE WHEN state='available' THEN record_count ELSE '0' END),
             decimal_sum(CASE WHEN state='available' THEN total_cost_usd ELSE '0' END),
-            decimal_sum(CASE WHEN state='claimed' THEN total_cost_usd ELSE '0' END),
             SUM(CASE WHEN state='pending' THEN row_count ELSE 0 END)
             FROM monthly_usage_stats WHERE project_id=?""",
             (project["id"],),
@@ -330,9 +328,7 @@ def _status(store: Store, connection: sqlite3.Connection) -> dict[str, Any]:
                 "detail_count": int(aggregate[0] or 0),
                 "record_count": int(aggregate[1] or 0),
                 "total_cost_usd": aggregate[2] or "0",
-                "available_cost_usd": aggregate[3] or "0",
-                "claimed_cost_usd": aggregate[4] or "0",
-                "pending_count": int(aggregate[5] or 0),
+                "pending_count": int(aggregate[3] or 0),
                 "start_date": bounds[0],
                 "end_date": bounds[1],
             }
@@ -341,7 +337,7 @@ def _status(store: Store, connection: sqlite3.Connection) -> dict[str, Any]:
     recoverable, directory_only, ambiguous = set(), set(), set()
     recoverable_rows = directory_rows = 0
     query = """SELECT session_id,COUNT(*) AS n,integer_sum(request_count) AS represented,
-        decimal_sum(CASE WHEN availability_state!='pending'
+        decimal_sum(CASE WHEN availability_state='available'
             THEN total_cost_usd ELSE '0' END) AS cost,
         SUM(availability_state='pending') AS pending,MIN(day) AS first_day,MAX(day) AS last_day
         FROM usage_records WHERE project_id='' AND suppressed=0 GROUP BY session_id"""
@@ -645,6 +641,7 @@ def _evaluate(
         "recovered_sessions": 0,
         "directory_only_sessions": 0,
         "manual_exceptions": 0,
+        "pending_count": 0,
     }
     total = DecimalSum()
     digest = hashlib.sha256()
@@ -671,7 +668,10 @@ def _evaluate(
             row["override_hash"] == row["content_hash"]
             and (request["action"] != "assign" or request["bind_sessions"])
         )
-        total.step(row["total_cost_usd"])
+        pending = row["availability_state"] == "pending"
+        summary["pending_count"] += int(pending)
+        cost = "0" if pending else row["total_cost_usd"]
+        total.step(cost)
         if row["session_id"]:
             sessions.add(row["session_id"])
         key = target or ""
@@ -687,13 +687,14 @@ def _evaluate(
         )
         group["detail_count"] += 1
         group["record_count"] += int(row["request_count"])
-        group["total_cost_usd"].step(row["total_cost_usd"])
+        group["total_cost_usd"].step(cost)
         digest.update(
             canonical_bytes(
                 [
                     row["record_key"],
                     row["content_hash"],
                     row["project_id"],
+                    row["availability_state"],
                     entry.get("current_hash"),
                     entry.get("candidate_hash"),
                     target,
@@ -724,6 +725,8 @@ def _evaluate(
         )
     if request["bind_sessions"]:
         warnings.append("已展开这些会话的全部现存明细；后续新增明细也继承项目默认。")
+    if summary["pending_count"]:
+        warnings.append("待核对记录一并处理归属，其费用待核实后计入合计。")
     if summary["manual_exceptions"]:
         warnings.append(f"保留 {summary['manual_exceptions']} 条有效的逐条人工归属例外。")
     if truncated:

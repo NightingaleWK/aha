@@ -94,15 +94,3 @@ def claim(**changes: Any) -> dict[str, Any]:
     result = {"purpose": "项目开发", "amount": None, "currency": "CNY", "amount_note": ""}
     result.update(changes)
     return result
-
-
-def analyze_capture(
-    store: Any, data: dict[str, Any] | None = None, **selection: Any
-) -> dict[str, Any]:
-    store.sync_data(data or source_data(), metadata(), trust="live")
-    return store.analyze(
-        selection.get("start_date", "2026-10-24"),
-        selection.get("end_date", "2026-10-26"),
-        selection.get("project_id", "all"),
-        target_batch_id=selection.get("target_batch_id"),
-    )

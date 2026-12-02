@@ -10,12 +10,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from test_storage_helpers import claim, detail, metadata, rollup, source_data
+from test_storage_helpers import detail, metadata, rollup, source_data
 
 from aha import ledger
 from aha.decimal_sql import DecimalSum, IntegerSum
 from aha.domain import AppError, canonical_bytes, record_key
-from aha.queries import _cursor_encode, _excluded_groups
+from aha.queries import _cursor_encode
 from aha.storage import Store
 
 
@@ -177,7 +177,7 @@ class LocalAnalysisTests(unittest.TestCase):
                 [detail(str(n)) for n in range(60)], [rollup(date="2026-10-26", request_count=100)]
             )
         )
-        analysis = self.store.analyze("2026-10-26", "2026-10-26", availability_mode="all")
+        analysis = self.store.analyze("2026-10-26", "2026-10-26")
         self.assertEqual(analysis["pending_count"], 0)
         self.assertEqual(analysis["summary"]["record_count"], 60)
         self.assertEqual(analysis["summary"]["detail_count"], 60)
@@ -220,84 +220,6 @@ class LocalAnalysisTests(unittest.TestCase):
             with self.assertRaises(AppError):
                 self.store.analyze(start, end)
 
-    def test_edit_aggregates_use_same_self_exemption_as_rows(self) -> None:
-        self.store.sync_data(source_data(), trust="live")
-        selected = self.store.analyze("2026-10-26", "2026-10-26")
-        saved = self.store.create_batch(selected, claim(), "aggregate-own-claims-00001")
-        ordinary = self.store.analyze("2026-10-26", "2026-10-26")
-        self.assertEqual(ordinary["summary"]["record_count"], 0)
-        own = self.store.analyze(
-            "2026-10-26", "2026-10-26", target_batch_id=saved["id"]
-        )
-        self.assertEqual(own["summary"]["record_count"], 1)
-        self.assertEqual(own["availability"]["excluded_summary"]["record_count"], 0)
-        self.assertEqual(own["availability"]["excluded_summary"]["total_cost_usd"], "0")
-        self.assertEqual(own["availability"]["excluded_groups"], [])
-        for kind in ("detail", "daily", "models"):
-            page = self.store.analysis_details(own, kind=kind)
-            self.assertEqual(len(page["rows"]), 1)
-        self.assertEqual(self.store.analysis_details(own)["rows"][0]["usage_state"], "available")
-
-    def test_target_excludes_only_other_owners_with_exact_summary_difference(self) -> None:
-        base = detail()["created_at"]
-        self.store.sync_data(source_data([
-            detail("a", model="unknown", pricing_model="unknown", total_cost_usd="0",
-                   input_token_semantics=2,
-                   input_tokens=2**63 - 1),
-            detail("b", created_at=base + 1, total_cost_usd="0.2"),
-            detail("c", created_at=base + 2, total_cost_usd="0.3"),
-        ]), trust="live")
-        p1 = self.store.save_project(None, "own", "", [])["project"]["id"]
-        p2 = self.store.save_project(None, "other", "", [])["project"]["id"]
-        rows = self.store.analysis_details(self.store.analyze("2026-10-26", "2026-10-26"))["rows"]
-        self.store.assign_keys([row["record_key"] for row in rows if row["request_id"] != "c"], p1)
-        self.store.assign_keys([row["record_key"] for row in rows if row["request_id"] == "c"], p2)
-        own = self.store.create_batch(self.store.analyze("2026-10-26", "2026-10-26", p1),
-                                      claim(), "target-own")
-        self.store.create_batch(self.store.analyze("2026-10-26", "2026-10-26", p2),
-                                claim(), "target-other")
-        result = self.store.analyze("2026-10-26", "2026-10-26", target_batch_id=own["id"])
-        basis = result["availability"]
-        self.assertEqual(basis["matched_summary"]["record_count"], 3)
-        self.assertEqual(basis["available_summary"]["record_count"], 2)
-        self.assertEqual(basis["available_summary"]["total_cost_usd"], "0.2")
-        self.assertEqual(basis["available_summary"]["unpriced_count"], 1)
-        self.assertEqual(basis["excluded_summary"]["record_count"], 1)
-        self.assertEqual(basis["excluded_summary"]["total_cost_usd"], "0.3")
-        self.assertEqual(basis["excluded_summary"]["unpriced_count"], 0)
-        self.assertEqual(sum(group["record_count"] for group in basis["excluded_groups"]), 1)
-        readonly = self.store.analyze("2026-10-26", "2026-10-26", target_batch_id=own["id"],
-                                      availability_mode="all")
-        self.assertEqual(readonly["summary"]["record_count"], 3)
-        for key in ("matched_summary", "available_summary", "excluded_summary", "excluded_groups"):
-            self.assertEqual(readonly["availability"][key], basis[key])
-        for mode, expected in (("available", (0, "0", 0)), ("all", (3, "0.5", 1))):
-            homepage = self.store.analyze("2026-10-26", "2026-10-26", availability_mode=mode)
-            point = self.store.analysis_trend(homepage)["points"][0]
-            self.assertEqual(
-                (point["record_count"], point["total_cost_usd"], point["unpriced_count"]), expected
-            )
-        only_project = self.store.analyze("2026-10-26", "2026-10-26", p2, availability_mode="all")
-        point = self.store.analysis_trend(only_project)["points"][0]
-        self.assertEqual((point["record_count"], point["total_cost_usd"]), (1, "0.3"))
-
-    def test_target_global_overlap_self_exemption_has_no_negative_exclusion(self) -> None:
-        self.store.sync_data(source_data([detail("a"), detail("b")]), trust="live")
-        p1 = self.store.save_project(None, "first", "", [])["project"]["id"]
-        p2 = self.store.save_project(None, "second", "", [])["project"]["id"]
-        all_rows = self.store.analysis_details(
-            self.store.analyze("2026-10-26", "2026-10-26")
-        )["rows"]
-        for row in all_rows:
-            self.store.assign_keys([row["record_key"]], p1 if row["request_id"] == "a" else p2)
-        saved = self.store.create_batch(self.store.analyze("2026-10-26", "2026-10-26", p1),
-                                        claim(), "same-second-owner")
-        other = self.store.analyze("2026-10-26", "2026-10-26", p2, target_batch_id=saved["id"])
-        self.assertEqual(other["summary"]["record_count"], 1)
-        self.assertEqual(other["availability"]["matched_summary"]["record_count"], 1)
-        self.assertEqual(other["availability"]["excluded_summary"]["record_count"], 0)
-        self.assertEqual(other["availability"]["excluded_groups"], [])
-
     def test_price_basis_changes_do_not_reprice_saved_cost(self) -> None:
         data = source_data([detail(total_cost_usd="0")])
         self.store.sync_data(data, trust="live")
@@ -335,27 +257,11 @@ class LocalAnalysisTests(unittest.TestCase):
                 amount = DecimalSum()
                 for row in expected:
                     amount.step(row["total_cost_usd"])
-                for mode in ("available", "all"):
-                    result = self.store.analyze(start, end, project, availability_mode=mode)
-                    self.assertEqual(result["summary"]["record_count"], len(expected))
-                    self.assertEqual(result["summary"]["total_cost_usd"], amount.finalize())
-                    self.assertEqual(result["summary"]["fresh_input_tokens"],
-                                     len(expected) * (2**63 - 1))
-        selection = self.store.analyze("2024-02-01", "2024-02-29")
-        saved = self.store.create_batch(selection, claim(), "monthly-claim")
-        self.assertEqual(
-            self.store.analyze("2024-02-01", "2024-02-29")["summary"]["record_count"], 0
-        )
-        self.assertEqual(self.store.analyze("2024-02-01", "2024-02-29",
-                                          availability_mode="all")["summary"], selection["summary"])
-        own = self.store.analyze("2024-02-01", "2024-02-29", target_batch_id=saved["id"])
-        self.assertEqual(own["summary"], selection["summary"])
-        self.assertEqual(
-            self.store.analysis_details(own, kind="models")["rows"][0]["record_count"], 3
-        )
-        self.store.void_batch(saved["id"], saved["generation"], "测试释放", "monthly-void")
-        self.assertEqual(self.store.analyze("2024-02-01", "2024-02-29")["summary"],
-                         selection["summary"])
+                result = self.store.analyze(start, end, project)
+                self.assertEqual(result["summary"]["record_count"], len(expected))
+                self.assertEqual(result["summary"]["total_cost_usd"], amount.finalize())
+                self.assertEqual(result["summary"]["fresh_input_tokens"],
+                                 len(expected) * (2**63 - 1))
         january = self.store.analyze("2024-01-01", "2024-01-31")
         key = self.store.analysis_details(january)["rows"][0]["record_key"]
         self.store.assign_keys([key], projects[0]["id"])
@@ -384,21 +290,20 @@ class LocalAnalysisTests(unittest.TestCase):
         self.assertEqual(monthly["summary"], daily["summary"])
         self.assertEqual(monthly["pending_count"], 0)
 
-    def test_status_and_limited_explanations_use_bounded_projection_work(self) -> None:
+    def test_status_uses_bounded_monthly_projection_work(self) -> None:
         # This fixture isolates projection-query work. Other tests cover deriving
-        # these rows from facts, claims and reconciliation transactions.
+        # these rows from facts and reconciliation transactions.
         projected = []
         expected_counts = {"detail": 0, "pending": 0, "represented": 0}
-        reference = {}
         start = date(2020, 1, 1)
         end = date(2024, 12, 31)
         for offset in range((end - start).days + 1):
             day = (start + timedelta(days=offset)).isoformat()
             for project in ("", "p1", "p2"):
                 for model in ("m0", "m1"):
-                    for state in ("available", "claimed", "pending"):
+                    for state in ("available", "pending"):
                         represented = 1
-                        if (day, project, model, state) == ("2020-01-02", "p2", "m0", "claimed"):
+                        if (day, project, model, state) == ("2020-01-02", "p2", "m0", "available"):
                             represented = 2**63 + 3
                         projected.append((
                             day, project, model, "detail", state, 1, str(represented),
@@ -409,11 +314,6 @@ class LocalAnalysisTests(unittest.TestCase):
                             expected_counts["pending"] += 1
                         else:
                             expected_counts["represented"] += represented
-                        if state != "available":
-                            for selection in ("all", project):
-                                key = (selection, day, model, state)
-                                count, total = reference.get(key, (0, 0))
-                                reference[key] = (count + 1, total + represented)
         with self.store._transaction():
             self.store._db.executemany(
                 "INSERT INTO daily_usage_stats VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", projected
@@ -444,25 +344,3 @@ class LocalAnalysisTests(unittest.TestCase):
         self.assertEqual(status["coverage"], {"start_date": start.isoformat(),
                                               "end_date": end.isoformat()})
         self.assertLess(instructions, len(projected) * 4, "status scanned full daily projections")
-        for project in ("all", "p1", "unassigned"):
-            results, work = [], []
-            for last in ("2020-01-31", end.isoformat()):
-                selection = {"start_date": start.isoformat(), "end_date": last,
-                             "project_id": project, "availability_mode": "available"}
-                instructions = 0
-                with patch.object(self.store, "read_connection", measured_reader):
-                    with self.store.read_connection() as connection:
-                        groups = _excluded_groups(connection, selection)
-                work.append(instructions)
-                observed = [(row["date"], row["model"], row["reason"],
-                             row["row_count"], row["record_count"]) for row in groups]
-                reference_project = "" if project == "unassigned" else project
-                expected = [(day, model, "reconciliation" if state == "pending" else "identity",
-                             counts[0], counts[1])
-                            for (scope, day, model, state), counts in sorted(reference.items())
-                            if scope == reference_project and day <= last][:100]
-                self.assertEqual(observed, expected)
-                results.append(observed)
-            self.assertEqual(results[0], results[1])
-            self.assertLessEqual(work[1], work[0] + 1000,
-                                 "LIMIT 100 still scanned or sorted later history")

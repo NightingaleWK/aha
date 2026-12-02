@@ -26,7 +26,7 @@ class ProjectTests(unittest.TestCase):
         return self.store.save_project(None, name, "", directories)["project"]["id"]
 
     def row(self) -> dict:
-        analysis = self.store.analyze("2026-10-01", "2026-10-31", availability_mode="all")
+        analysis = self.store.analyze("2026-10-01", "2026-10-31")
         return self.store.analysis_details(analysis)["rows"][0]
 
     def test_paths_use_their_own_platform_rules(self) -> None:

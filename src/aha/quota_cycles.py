@@ -565,7 +565,7 @@ def _members(
     first_second = limits.low // SECOND
     last_second = (limits.high + SECOND - 1) // SECOND
     predicates = [
-        "r.kind='detail'", "r.suppressed=0", "r.availability_state IN ('available','claimed')",
+        "r.kind='detail'", "r.suppressed=0", "r.availability_state='available'",
         "r.event_time<:as_of_end",
     ]
     params: dict[str, Any] = {

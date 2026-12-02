@@ -5,8 +5,8 @@ const state = {
   csrf: "", today: "", now: "", ledger: null, sync: null, syncBusy: false, syncGeneration: 0, syncPreviewPending: false,
   ledgerRequest: 0, projectsRequest: 0, reconciliationsRequest: 0, reconciliationView: null,
   config: {revision: 0, projects: []}, analysis: null, tab: "daily", page: 1,
-  rows: [], total: 0, cursor: null, nextCursor: null, cursors: [null], dailyDate: "", selected: new Map(), batches: [], batch: null,
-  busy: false, pendingBatch: null, claimAnalysis: null, revision: null, lifecycle: null, noticeTimer: null, stopped: false,
+  rows: [], total: 0, cursor: null, nextCursor: null, cursors: [null], dailyDate: "", selected: new Map(),
+  busy: false, noticeTimer: null, stopped: false,
   filterGeneration: 0, analysisRequest: 0, previewRequest: 0, trendRequest: 0,
   sources: [], sourceSettings: null, sourceSave: null, syncCancelling: false, dataDirectory: "",
   backupBusy: false, backupGeneration: 0, backupJob: null, backupUpload: null, backupController: null,
@@ -21,7 +21,6 @@ const state = {
   directoryVisibilityRevision: 0, directoryCommitMessage: "",
   directorySelected: {hide: new Set(), restore: new Set()},
 };
-const labels = {draft: "草稿", submitted: "已提交", reimbursed: "已报销", voided: "已作废"};
 const origins = {directory_binding: "目录整体关联", manual: "手动分配", directory_rule: "目录匹配", session_binding: "会话默认归属", history_restore: "历史依据恢复", identity_confirmation: "身份核对归属", retained: "已保存归属", unassigned: "未归属"};
 const associationReasons = {recoverable: "历史依据可恢复", directory_unbound: "有目录，待确认归属", missing: "缺少目录依据", conflict: "目录依据存在冲突"};
 const counts = (value) => new Intl.NumberFormat("zh-CN").format(value ?? 0);
@@ -32,10 +31,6 @@ const timeRange = AhaTimeRange.create($("time-range-control"), {
   id: "usage-range", context: timeContext, onApply: applyTimeRange,
 });
 timeRange.setIntent({kind: "preset", preset: "last_14d", follow_now: true});
-const revisionTimeRange = AhaTimeRange.create($("revision-range-control"), {
-  id: "revision-range", label: "修订时间范围", context: timeContext, onApply: applyRevisionTimeRange,
-});
-
 function node(tag, className, text) {
   const item = document.createElement(tag);
   if (className) item.className = className;
@@ -72,7 +67,6 @@ function notify(message, kind = "success") {
   clearFeedback();
   if (kind === "error") {
     const dialog = document.activeElement?.closest?.("dialog[open]")
-      || ["overlap-dialog", "claim-dialog"].map($).find((item) => item.open)
       || document.querySelector("dialog[open]");
     if (dialog) {
       const alert = node("p", "dialog-message", message); alert.setAttribute("role", "alert");
@@ -103,7 +97,7 @@ async function api(path, body, isCurrent = () => true) {
   if (!response.ok) {
     const error = new Error(result.message || "操作未完成，请重试。");
     error.code = result.code;
-    if (isCurrent() && ["analysis_expired", "classification_changed", "availability_changed", "usage_claimed", "data_changed", "stale_analysis", "ledger_changed"].includes(error.code)) {
+    if (isCurrent() && ["analysis_expired", "classification_changed", "data_changed", "stale_analysis", "ledger_changed"].includes(error.code)) {
       invalidate("用量已变化，请更新预览");
       error.invalidated = true;
     }
@@ -144,7 +138,7 @@ function refreshPendingSyncPreview() {
 function syncActions() {
   if (state.stopped) {
     document.querySelectorAll("button,input,textarea,select").forEach((control) => { control.disabled = true; });
-    AhaForms.sync(); timeRange.setDisabled(true); revisionTimeRange.setDisabled(true);
+    AhaForms.sync(); timeRange.setDisabled(true);
     return;
   }
   const start = $("load-default");
@@ -163,14 +157,10 @@ function syncActions() {
   syncSourceSettings();
   $("analyze").disabled = state.busy || !state.ledger;
   $("view-details").disabled = state.busy || !state.analysis;
-  syncClaimActions();
-  $("refresh-availability").disabled = state.busy || !state.ledger;
-  $("save-revision").disabled = state.busy || !state.revision || ($("revision-basis").value === "current" && (!state.revision.analysis || !hasUsage(state.revision.analysis.summary)));
   $("assign").disabled = state.busy || state.selected.size === 0;
   $("prev-page").disabled = state.busy || state.page <= 1;
   $("next-page").disabled = state.busy || !state.nextCursor;
   $("clear-daily-selection").disabled = state.busy || !state.analysis || !state.dailyDate;
-  $("revision-analyze").disabled = state.busy || !state.revision || !state.ledger;
   $("view-all-history").disabled = state.busy || !state.ledger?.coverage?.start_date;
   $("create-full-backup").disabled = state.busy || state.backupBusy;
   $("restore-backup").disabled = state.busy || state.backupBusy;
@@ -185,7 +175,6 @@ function syncActions() {
   syncReconciliationActions();
   quotaCycles.updateControls();
   timeRange.setDisabled(state.busy || !state.now);
-  revisionTimeRange.setDisabled(state.busy || !state.now || !state.revision || $("revision-basis").value !== "current");
   AhaForms.sync();
 }
 function page(name) {
@@ -196,7 +185,7 @@ function page(name) {
     state.directoryRequest += 1;
     state.directoryLoading = false;
   }
-  const titles = {usage: "用量与费用", quota: "周期统计", projects: "项目管理", batches: "报销记录"};
+  const titles = {usage: "用量与费用", quota: "周期统计", projects: "项目管理"};
   document.querySelectorAll(".page").forEach((item) => { item.hidden = item.id !== `page-${name}`; });
   document.querySelectorAll("[data-page]").forEach((item) => {
     item.classList.toggle("active", item.dataset.page === name);
@@ -215,7 +204,6 @@ function empty(target, title, description) {
 function invalidate(message = "条件已更改，请更新预览") {
   state.filterGeneration += 1;
   state.analysis = null;
-  state.pendingBatch = null;
   state.selected.clear();
   state.rows = [];
   state.page = 1; state.cursor = null; state.nextCursor = null; state.cursors = [null];
@@ -224,13 +212,11 @@ function invalidate(message = "条件已更改，请更新预览") {
   $("trend-plot").replaceChildren();
   setTrendStatus("更新预览后显示趋势。");
   renderDailySelection();
-  invalidateRevision();
   timeRange.markPending();
   $("reconciliation-note").hidden = true;
   $("empty-range-note").hidden = true;
   $("assignment-coverage-note").hidden = true;
   ["metric-cost", "metric-count", "metric-tokens", "metric-unassigned"].forEach((id) => { $(id).textContent = "—"; });
-  $("availability-panel").hidden = true;
   $("token-strip").hidden = true;
   $("coverage-note").hidden = true;
   $("analysis-warnings").replaceChildren();
@@ -243,23 +229,10 @@ function invalidate(message = "条件已更改，请更新预览") {
     state.ledger ? "按所选项目和时间查看本地台账。" : "本地资料加载后即可查询。");
   syncActions();
 }
-function invalidateRevision(message = "用量已变化，请点击“更新用量”。") {
-  if (!state.revision || $("revision-basis").value !== "current") return;
-  state.revision.analysis = null;
-  state.revision.filterGeneration += 1;
-  if (state.pendingBatch?.batchId === state.revision.batchId) state.pendingBatch = null;
-  revisionTimeRange.markPending();
-  $("revision-preview").replaceChildren(node("p", "", message));
-}
 async function applyTimeRange(intent) {
   if (state.busy || state.stopped) throw new Error("请等待当前操作完成后重试。");
   timeRange.setIntent(intent);
   await run("正在更新预览…", analyze, {rethrow: true});
-}
-async function applyRevisionTimeRange(intent) {
-  if (state.busy || !state.revision || $("revision-basis").value !== "current") throw new Error("请重新打开当前报销记录后选择用量。");
-  revisionTimeRange.setIntent(intent);
-  await run("正在更新用量…", prepareRevisionPreview, {rethrow: true});
 }
 function rangeDescription(result) {
   return AhaTimeRange.describe(AhaTimeRange.fromAnalysis(result)) || `${result.start_date} 至 ${result.end_date}`;
@@ -719,12 +692,6 @@ async function refreshProjects(isCurrent = () => true) {
   assignment.value = state.config.projects.some((project) => project.id === previousAssignment) ? previousAssignment : "";
   select.value = previous;
   if (select.selectedIndex < 0) select.value = "all";
-  if (state.revision && $("revision-dialog").open) {
-    const revisionProject = $("revision-project"); const selectedProject = revisionProject.value;
-    revisionProject.replaceChildren(...[...select.options].map((option) => option.cloneNode(true)));
-    revisionProject.value = selectedProject;
-    if (revisionProject.selectedIndex < 0) revisionProject.value = "all";
-  }
   for (const [id, options, fallback] of [
     ["association-filter-project", [["unassigned", "待归属记录"], ["all", "全部项目（含未归属）"]], "unassigned"],
     ["association-target-project", [["", "请选择项目"]], ""],
@@ -774,14 +741,14 @@ function renderProjects() {
       if (usage.pending_count) cell.append(node("span", "subline", `${counts(usage.pending_count)} 条待核对`));
       return cell;
     }},
-    {title: "参考成本 USD", numeric: true, value: (project) => {
+    {title: "参考费用 USD", numeric: true, value: (project) => {
       const usage = usages.get(project.id);
       return usage ? money(usage.total_cost_usd) : "—";
     }},
     {title: "操作", value: (project) => {
       const actions = node("div", "table-actions");
       actions.append(actionButton("查看费用", () => run("正在查询项目费用…", async () => {
-        $("project-select").value = project.id; $("availability-mode").value = "all";
+        $("project-select").value = project.id;
         timeRange.setIntent({kind: "preset", preset: "all", follow_now: false});
         AhaForms.sync(); page("usage"); await analyze();
       }), "text-button"), actionButton("管理目录", () => openProject(project), "text-button"));
@@ -1046,10 +1013,9 @@ function renderProjectBindingImpact(result) {
   const target = $("project-binding-summary");
   target.replaceChildren(
     node("p", "", `${counts(result.project.directories.length)} 个目录 · ${counts(summary.detail_count)} 条已有明细 · ${counts(summary.session_count)} 个会话`),
-    node("p", "project-binding-cost", `参考成本 ${money(summary.total_cost_usd)} USD`),
+    node("p", "project-binding-cost", `参考费用 ${money(summary.total_cost_usd)} USD`),
     node("p", "", `已有 ${counts(summary.already_assigned_count)} 条属于此项目；本次将更新 ${counts(summary.changed_count)} 条记录的归属或关联依据。`));
   if (!summary.detail_count && result.project.directories.length) target.append(node("p", "field-help", "这些目录目前没有可确定的已有记录，确认后识别到的新用量会自动归入。"));
-  if (summary.claimed_count) target.append(node("p", "field-help", `其中 ${counts(summary.claimed_count)} 条已有报销占用；占用及已保存材料保持不变。`));
   if (summary.pending_count) target.append(node("p", "field-help", `其中 ${counts(summary.pending_count)} 条用量待核对，参考金额以核对结果为准。`));
   if (summary.recovered_sessions) target.append(node("p", "field-help", `将采用已保存的唯一有效历史目录，恢复 ${counts(summary.recovered_sessions)} 个会话的目录依据。`));
   const directories = $("project-binding-directories"); directories.replaceChildren();
@@ -1063,7 +1029,7 @@ function renderProjectBindingImpact(result) {
     {title: "原项目", value: (row) => row.from_project_name || "未归属", wrap: true},
     {title: "归入项目", value: (row) => row.to_project_name || result.project.name, wrap: true},
     {title: "明细", value: (row) => counts(row.detail_count), numeric: true},
-    {title: "参考成本 USD", value: (row) => money(row.total_cost_usd), numeric: true},
+    {title: "参考费用 USD", value: (row) => money(row.total_cost_usd), numeric: true},
   ], result.changes));
   const transfers = $("project-binding-transfers"); transfers.replaceChildren();
   for (const transfer of result.transfers || []) transfers.append(node("p", "warning", `目录 ${transfer.path} 将从“${transfer.from_project_name}”整体转入“${result.project.name}”，原项目不再绑定这个目录。`));
@@ -1211,7 +1177,7 @@ function renderAssociationOverview() {
   for (const [label, value, help] of [
     ["已归属明细", counts(summary.assigned_detail_count), "消费与项目关系已保存"],
     ["待归属明细", counts(summary.unassigned_detail_count)],
-    ["待归属参考成本", `${money(summary.unassigned_cost_usd)} USD`, "已核实部分，按原消费金额"],
+    ["待归属参考费用", `${money(summary.unassigned_cost_usd)} USD`, "已核实部分，按原消费金额"],
     ["历史依据可恢复", counts(summary.recoverable_detail_count), `${counts(summary.recoverable_sessions)} 个会话可重新关联项目${result.metadata_scan_truncated ? "（已检查部分）" : ""}`],
   ]) {
     const card = node("section", "association-metric");
@@ -1259,7 +1225,7 @@ async function refreshAssociationRecords(isCurrent = () => true) {
   state.associationRows = result.rows || [];
   state.associationNextCursor = result.next_cursor || null;
   renderAssociationRecords();
-  $("association-status").textContent = "记录已更新。修改筛选后请重新查询；项目合计与材料按实际保存的归属计算。";
+  $("association-status").textContent = "记录已更新。修改筛选后请重新查询。";
 }
 async function refreshAssociations(isCurrent = () => true) {
   if (!isCurrent()) return;
@@ -1292,7 +1258,7 @@ function renderAssociationRecords(focus = null) {
     });
     if (focus?.page) focusTarget = select;
     selectCell.append(select); header.append(selectCell);
-    for (const label of ["日期 / 模型", "当前项目", "目录 / 会话", "待处理原因", "参考成本 USD"]) header.append(node("th", "", label));
+    for (const label of ["日期 / 模型", "当前项目", "目录 / 会话", "待处理原因", "参考费用 USD"]) header.append(node("th", "", label));
     head.append(header); item.append(head); const body = node("tbody");
     for (const row of rows) {
       const selected = state.associationAllFiltered || state.associationSelected.has(row.record_key);
@@ -1362,14 +1328,14 @@ async function previewAssociations(action) {
     : action === "reclassify" ? "将按当前目录规则追溯调整所选记录。请核对项目和费用影响后确认。"
       : "以下预览包含所选的全部记录，包含跨页选择；确认后保存到项目台账。";
   $("association-preview-summary").append(
-    node("p", "", `${counts(summary.selected_detail_count)} 条明细 · 参考成本 ${money(summary.total_cost_usd)} USD`),
+    node("p", "", `${counts(summary.selected_detail_count)} 条明细 · 参考费用 ${money(summary.total_cost_usd)} USD`),
     node("p", "", `预计调整 ${counts(summary.changed_count)} 条记录${summary.recovered_sessions ? `，恢复 ${counts(summary.recovered_sessions)} 个会话目录` : ""}。`));
   if (summary.directory_only_sessions) $("association-preview-summary").append(node("p", "field-help", `${counts(summary.directory_only_sessions)} 个会话仅能恢复目录，项目仍需分配。`));
   if (request.bind_sessions) $("association-preview-summary").append(node("p", "field-help", `已展开到所选 ${counts(summary.session_count)} 个会话的全部现存明细，包含当前筛选以外的成员；后续新增明细也沿用目标项目，已有逐条人工例外保持优先。`));
   if (result.projects?.length) $("association-preview-projects").append(table([
     {title: "目标项目", value: (row) => row.name || row.project_name || "未归属", wrap: true},
     {title: "明细", value: (row) => counts(row.detail_count ?? row.record_count), numeric: true},
-    {title: "参考成本 USD", value: (row) => money(row.total_cost_usd), numeric: true},
+    {title: "参考费用 USD", value: (row) => money(row.total_cost_usd), numeric: true},
   ], result.projects));
   for (const warning of result.warnings || []) $("association-preview-warnings").append(node("p", "warning", warning));
   syncAssociationActions();
@@ -1422,7 +1388,7 @@ function renderAssignmentCoverage(result) {
   const coverage = result.assignment_coverage;
   $("assignment-coverage-note").hidden = !coverage || coverage.status !== "incomplete";
   if (coverage?.status !== "incomplete") return;
-  $("assignment-coverage-description").textContent = `同期有 ${counts(coverage.unassigned_detail_count)} 条明细待归属，参考成本 ${money(coverage.unassigned_cost_usd)} USD。`;
+  $("assignment-coverage-description").textContent = `同期有 ${counts(coverage.unassigned_detail_count)} 条明细待归属，参考费用 ${money(coverage.unassigned_cost_usd)} USD。`;
 }
 function reviewAction() {
   const button = actionButton("查看待核对", () => { void openReconciliations(button); }, "text-button");
@@ -1458,7 +1424,7 @@ function renderTrend(result, analysis) {
   const heights = trendHeights(points);
   const bars = node("div", "trend-bars");
   bars.setAttribute("role", "group");
-  bars.setAttribute("aria-label", "参考成本（美元）");
+  bars.setAttribute("aria-label", "参考费用（美元）");
   const last = points.length - 1;
   const ticks = [0, Math.round(last / 3), Math.round(last * 2 / 3), last];
   const buttons = points.map((point, index) => {
@@ -1547,7 +1513,7 @@ async function analyze() {
   try {
     result = await api("/api/analysis", {
       classification_revision: state.config.revision, time_range: timeRange.getIntent(),
-      project_id: $("project-select").value, availability_mode: $("availability-mode").value,
+      project_id: $("project-select").value,
     }, isCurrent);
   } catch (error) {
     if (!isCurrent() && !error.invalidated) return;
@@ -1558,18 +1524,13 @@ async function analyze() {
   state.analysis = result; state.page = 1; state.cursor = null; state.nextCursor = null; state.cursors = [null]; state.selected.clear();
   if (result.time_range?.resolved_at) state.now = result.time_range.resolved_at;
   timeRange.setResolved(AhaTimeRange.fromAnalysis(result));
-  renderAvailability(result);
   const summary = result.summary;
   renderEmptyRange(result);
-  const availableOnly = result.availability_mode === "available";
   const pending = result.pending_count || 0;
   const reconciliationNote = $("reconciliation-note");
-  reconciliationNote.hidden = !pending || (availableOnly && Boolean(result.availability));
+  reconciliationNote.hidden = !pending;
   reconciliationNote.replaceChildren();
-  if (!reconciliationNote.hidden) reconciliationNote.append(node("span", "", `${counts(pending)} 项待核对，未计入费用。`), reviewAction());
-  $("metric-cost-label").textContent = availableOnly ? "可用参考成本" : "已核实参考成本";
-  $("metric-count-label").textContent = availableOnly ? "可用用量" : "用量记录数";
-  $("metric-token-label").textContent = availableOnly ? "可用 Token" : "总 Token";
+  if (!reconciliationNote.hidden) reconciliationNote.append(node("span", "", `${counts(pending)} 条用量待核对，暂未计入汇总。`), reviewAction());
   $("metric-cost").textContent = money(summary.total_cost_usd);
   $("metric-count").textContent = counts(summary.record_count);
   $("metric-tokens").textContent = counts(summary.total_tokens);
@@ -1666,19 +1627,19 @@ function aggregateColumns(kind) {
     {title: "输入", numeric: true, value: (row) => counts(row.fresh_input_tokens)},
     {title: "输出", numeric: true, value: (row) => counts(row.output_tokens)},
     {title: "总 Token", numeric: true, value: (row) => counts(row.total_tokens)},
-    {title: "参考成本 USD", numeric: true, value: costCell}];
+    {title: "参考费用 USD", numeric: true, value: costCell}];
 }
 function renderRowTable() {
   const columns = [
     {title: "北京时间", value: (row) => row.time?.replace("T", " ").replace("+08:00", ""), wrap: false},
     {title: "项目", value: projectCell, wrap: true},
-    ...(state.analysis?.availability_mode === "all" ? [{title: "使用状态", value: usageCell, wrap: true}] : []),
+    {title: "核对状态", value: (row) => row.usage_state === "pending" ? node("span", "status pending", "待核对") : "已核实"},
     {title: "模型与来源", value: detailModelCell, wrap: true},
     {title: "输入", numeric: true, value: (row) => counts(row.fresh_input_tokens)},
     {title: "输出", numeric: true, value: (row) => counts(row.output_tokens)},
     {title: "缓存读取", numeric: true, value: (row) => counts(row.cache_read_tokens)},
     {title: "缓存写入", numeric: true, value: (row) => counts(row.cache_creation_tokens)},
-    {title: "参考成本 USD", numeric: true, value: costCell},
+    {title: "参考费用 USD", numeric: true, value: costCell},
   ];
   $("preview-table").replaceChildren(table(columns, state.rows, $("usage-legacy-tools").open));
 }
@@ -1749,415 +1710,11 @@ async function applyAssignment() {
   await refreshProjects(); invalidate("人工归属已更新"); await analyze();
   notify("已更新项目归属。");
 }
-function claim(prefix = "claim") {
-  return {purpose: $(`${prefix}-purpose`).value, amount: $(`${prefix}-amount`).value.trim(),
-    currency: $(`${prefix}-currency`).value, amount_note: $(`${prefix}-note`).value};
-}
-function canCreateClaim(analysis) {
-  return analysis?.availability_mode === "available" && !analysis.target_batch_id && hasUsage(analysis.summary);
-}
-function syncClaimActions() {
-  const allowed = canCreateClaim(state.analysis);
-  const stale = $("claim-dialog").open && state.claimAnalysis !== state.analysis;
-  $("open-claim").disabled = state.busy || !allowed;
-  $("create-batch").disabled = state.busy || !allowed || !$("claim-dialog").open || stale;
-  const lock = $("claim-lock");
-  lock.hidden = !state.analysis || allowed;
-  lock.textContent = state.analysis?.availability_mode === "all" ? "切回可用用量可生成材料。" : "当前范围没有可用记录。";
-  const refresh = $("claim-refresh-preview");
-  refresh.hidden = !stale || Boolean(state.analysis && !allowed);
-  refresh.disabled = state.busy || !state.ledger;
-  refresh.textContent = state.analysis ? "采用最新预览" : "更新预览";
-  const explanation = $("claim-explanation");
-  explanation.hidden = !stale;
-  const message = !stale ? "" : refresh.hidden
-    ? "当前没有可报销用量。请调整筛选后再试。"
-    : "用量已变化。请核对最新预览再保存。";
-  if (explanation.textContent !== message) explanation.textContent = message;
-}
-function setClaimAnalysis(analysis) {
-  state.claimAnalysis = analysis;
-  $("claim-preview-project").textContent = analysis.project_name;
-  $("claim-preview-range").textContent = `${rangeDescription(analysis)}（北京时间）`;
-  $("claim-preview-count").textContent = `${counts(analysis.summary.record_count)} 条记录`;
-  $("claim-preview-cost").textContent = `${money(analysis.summary.total_cost_usd)} USD`;
-  syncClaimActions();
-}
-function openClaimDialog() {
-  if (state.busy || state.stopped || !canCreateClaim(state.analysis) || $("claim-dialog").open) return;
-  clearFeedback();
-  for (const id of ["claim-amount", "claim-note"]) $(id).removeAttribute("aria-invalid");
-  setClaimAnalysis(state.analysis);
-  $("claim-dialog").showModal();
-  syncClaimActions();
-  $("claim-purpose").focus({preventScroll: true});
-}
-async function refreshClaimPreview() {
-  if (state.busy || !$("claim-dialog").open) return;
-  await run("正在更新用量…", async () => {
-    if (!state.analysis) await analyze();
-    if ($("claim-dialog").open && canCreateClaim(state.analysis)) setClaimAnalysis(state.analysis);
-  });
-  if ($("claim-dialog").open && state.claimAnalysis === state.analysis) $("claim-purpose").focus({preventScroll: true});
-}
-function claimValidationError(value) {
-  if (!value.amount) return null;
-  if (!/^\d+(\.\d{1,2})?$/.test(value.amount)) return {field: "amount", message: "请填写非负金额，最多两位小数。"};
-  if (!value.amount_note.trim()) return {field: "note", message: "请填写金额依据。"};
-  return null;
-}
-function validateClaim(value) {
-  const error = claimValidationError(value);
-  if (error) throw new Error(error.message);
-}
-function submitClaim() {
-  if (state.busy || state.stopped || !$("claim-dialog").open) return;
-  const analysis = state.claimAnalysis;
-  if (analysis !== state.analysis || !canCreateClaim(analysis)) return;
-  const value = claim();
-  const error = claimValidationError(value);
-  for (const id of ["claim-amount", "claim-note"]) $(id).removeAttribute("aria-invalid");
-  if (error) {
-    notify(error.message, "error");
-    const input = $(`claim-${error.field}`);
-    input.setAttribute("aria-invalid", "true");
-    input.focus();
-    return;
-  }
-  void run("正在保存报销记录…", () => prepareBatch({analysis_id: analysis.analysis_id, claim: value}));
-}
-function ownerLink(owner, closeDialog = null) {
-  const link = node("button", "batch-link", `${owner.number || "报销记录"} · v${owner.version}`);
-  link.addEventListener("click", () => run("正在加载报销记录…", async () => {
-    if (closeDialog) $(closeDialog).close();
-    if (closeDialog === "overlap-dialog") $("claim-dialog").close();
-    page("batches"); await showBatch(owner.batch_id);
-    $("batch-detail").scrollIntoView({block: "start"});
-  }));
-  return link;
-}
-function renderAvailability(result) {
-  const availability = result.availability;
-  const target = $("availability-groups"); target.replaceChildren();
-  if (!availability) { $("availability-panel").hidden = true; return; }
-  const available = availability.available_summary;
-  const excluded = availability.excluded_summary;
-  const pending = result.pending_count || 0;
-  const readOnly = availability.mode === "all";
-  const reasons = [
-    excluded.record_count ? `${counts(excluded.record_count)} 条已占用` : "",
-    pending ? `${counts(pending)} 项待核对` : "",
-  ].filter(Boolean);
-  $("availability-title").textContent = readOnly ? "全部用量，仅供查看" : reasons.join(" · ");
-  const summary = $("availability-summary");
-  summary.replaceChildren(node("span", "", readOnly ? "切换到可用用量后可生成报销材料。" : `可用 ${counts(available.record_count)} 条。`));
-  if (pending && !readOnly) summary.append(reviewAction());
-  for (const group of availability.excluded_groups || []) {
-    const item = node("div", "availability-group");
-    const reason = {reconciliation: "待核对", identity: "已占用"}[group.reason] || group.message || "已排除";
-    item.append(node("p", "", [group.date, group.model, `${counts(group.record_count)} 条明细 ${reason}`].filter(Boolean).join(" · ")));
-    const owners = node("div", "availability-owners");
-    for (const owner of group.owners || []) {
-      owners.append(ownerLink(owner), node("span", `status ${owner.status}`, labels[owner.status] || owner.status));
-    }
-    if (group.owners?.length) item.append(owners);
-    target.append(item);
-  }
-  $("availability-panel").hidden = !readOnly && !reasons.length;
-}
-function usageCell(row) {
-  const stateLabel = {available: "可用", claimed: "已占用", ambiguous: "待核对", pending: "待核对"};
-  const content = node("span", "", "");
-  content.append(node("span", `status ${row.usage_state || "available"}`, stateLabel[row.usage_state] || "可用"));
-  for (const owner of row.usage_owners || []) {
-    const line = node("span", "subline"); line.append(ownerLink(owner)); content.append(line);
-  }
-  return content;
-}
-async function prepareBatch(payload, batchId = null) {
-  validateClaim(payload.claim);
-  const signature = JSON.stringify({payload, batchId});
-  const prior = state.pendingBatch;
-  const key = prior?.signature === signature ? prior.request.idempotency_key : crypto.randomUUID();
-  const request = {...payload, idempotency_key: key};
-  const pending = {request, batchId, signature, previewed: prior?.signature === signature && prior.previewed};
-  state.pendingBatch = pending;
-  // A lost create response must retry the original request, not fail a newer preview.
-  if (pending.previewed) return saveBatch();
-  const previewRequest = {...request};
-  if (batchId) previewRequest.batch_id = batchId;
-  const active = () => state.pendingBatch === pending && !state.stopped;
-  let result;
-  try { result = await api("/api/batches/preview", previewRequest, active); }
-  catch (error) { if (!active() && !error.invalidated) return; throw error; }
-  if (!active()) return;
-  if (result.blocking) {
-    renderOverlaps(result.conflicts);
-    if (!batchId) invalidate("用量已变化，请更新预览");
-    if ($("revision-dialog").open) $("revision-dialog").close();
-    $("overlap-dialog").showModal();
-    return;
-  }
-  pending.previewed = true;
-  await saveBatch();
-}
-function renderOverlaps(conflicts) {
-  const target = $("overlap-list"); target.replaceChildren();
-  for (const conflict of conflicts) {
-    const item = node("article", "overlap-item");
-    item.append(node("p", "", conflict.message));
-    const owners = node("div", "availability-owners");
-    for (const owner of conflict.owners || []) owners.append(ownerLink(owner, "overlap-dialog"));
-    item.append(owners); target.append(item);
-  }
-}
-async function saveBatch() {
-  const pending = state.pendingBatch;
-  if (!pending) throw new Error("请更新预览后重新保存。");
-  const path = pending.batchId ? `/api/batches/${encodeURIComponent(pending.batchId)}/revisions` : "/api/batches";
-  const saved = await api(path, pending.request, () => state.pendingBatch === pending && !state.stopped);
-  state.pendingBatch = null;
-  $("overlap-dialog").close(); $("revision-dialog").close();
-  state.revision = null;
-  if (!pending.batchId) {
-    $("claim-dialog").close();
-    for (const id of ["claim-purpose", "claim-amount", "claim-note"]) $(id).value = "";
-  }
-  invalidate("已保存，请更新预览");
-  let refreshed = true;
-  try { await refreshBatches(); if (state.ledger) await analyze(); }
-  catch { refreshed = false; }
-  try { await download(saved.batch_id || saved.id, saved.version); }
-  catch { throw new Error("已保存，下载失败。到报销记录重新下载。"); }
-  const message = saved.lifecycle === "voided" ? "已下载已作废记录的历史材料。"
-    : !saved.is_effective ? "已下载该历史版本的材料。"
-    : refreshed ? "已保存报销记录，材料已下载。" : "已保存报销记录，材料已下载。请更新预览后继续。";
-  notify(message);
-}
-async function download(id, version) {
-  const path = `/api/batches/${encodeURIComponent(id)}/revisions/${version}/download`;
-  let response;
-  try { response = await fetch(path, {method: "HEAD", credentials: "same-origin", cache: "no-store"}); }
-  catch { throw new Error("下载失败，请确认程序仍在运行后重试。"); }
-  if (!response.ok) throw new Error("材料无法下载，请在报销记录中核对后重试。");
-  // Let the browser stream the authenticated response directly to its download manager.
-  const anchor = node("a"); anchor.href = path; anchor.download = "";
-  document.body.append(anchor); anchor.click(); anchor.remove();
-}
-async function refreshBatches() {
-  const displayedBatchId = state.batch?.id || state.batch?.batch_id;
-  state.batches = (await api("/api/batches")).batches;
-  $("batch-nav-count").textContent = counts(state.batches.length);
-  renderBatches();
-  if (displayedBatchId) await showBatch(displayedBatchId);
-}
-function batchStatus(row) {
-  return row.lifecycle === "voided" ? row.lifecycle : row.status;
-}
-function renderBatches() {
-  if (!state.batches.length) {
-    empty($("batch-list"), "暂无报销记录", "在“用量与费用”选择项目和日期后保存。"); return;
-  }
-  const list = table([
-    {title: "记录", value: (row) => {
-      const id = row.id || row.batch_id;
-      const link = node("button", "batch-link", row.number);
-      link.type = "button"; link.dataset.batchId = id;
-      link.addEventListener("click", () => run("正在读取报销记录…", async () => {
-        await showBatch(id);
-        $("batch-detail-heading").focus({preventScroll: true});
-        $("batch-detail").scrollIntoView({block: "start"});
-      }));
-      const record = node("span"); record.append(link);
-      if (row.active_version) record.append(node("span", "subline", `v${row.active_version}`));
-      return record;
-    }},
-    {title: "项目 / 期间", wrap: true, value: (row) => {
-      const text = node("span", "", row.project_name);
-      text.append(node("span", "subline", `${rangeDescription(row)}（北京时间）`)); return text;
-    }},
-    {title: "状态", value: (row) => node("span", `status ${batchStatus(row)}`, labels[batchStatus(row)])},
-    {title: "参考成本 USD", numeric: true, value: (row) => money(row.total_cost_usd)},
-    {title: "申请金额", numeric: true, value: (row) => row.claim.amount == null || row.claim.amount === "" ? "未填写" : `${money(row.claim.amount)} ${row.claim.currency}`},
-    {title: "创建时间", value: (row) => dateTime(row.created_at)},
-  ], state.batches);
-  list.className = "compact-table";
-  $("batch-list").replaceChildren(list);
-}
-async function showBatch(id) {
-  state.batch = await api(`/api/batches/${encodeURIComponent(id)}`);
-  renderBatchDetail();
-}
 function actionButton(label, action, className = "button small") {
   const button = node("button", className, label);
   button.type = "button";
   button.addEventListener("click", action);
   return button;
-}
-async function markStatus(batch, revision, status) {
-  await api(`/api/batches/${encodeURIComponent(batch.id || batch.batch_id)}/revisions/${revision.version}/status`, {status, expected_generation: batch.generation});
-  invalidate("记录已更新，请更新预览");
-  await refreshBatches();
-  if (state.ledger) {
-    try { await analyze(); } catch { /* The saved status is retained; the next preview can retry. */ }
-  }
-  notify(`已标记为“${labels[status]}”。`);
-}
-function renderBatchDetail() {
-  const batch = state.batch; const target = $("batch-detail"); target.replaceChildren();
-  if (!batch) return;
-  const panel = node("section", "panel"); const header = node("div", "batch-detail-header");
-  const title = node("h2", "", `${batch.number} · 修改历史`);
-  title.id = "batch-detail-heading"; title.tabIndex = -1;
-  const heading = node("div"); heading.append(title);
-  if (batch.lifecycle === "voided") heading.append(node("p", "", "此记录已作废，历史材料可继续下载。"));
-  if (batch.current_difference_count) heading.append(node("p", "warning", `${counts(batch.current_difference_count)} 条用量的当前来源值与保存依据不同，历史材料保持原值。`));
-  const headerActions = node("div", "revision-actions");
-  headerActions.append(actionButton("收起", () => {
-    const button = [...$("batch-list").querySelectorAll("[data-batch-id]")].find((item) => item.dataset.batchId === (batch.id || batch.batch_id));
-    state.batch = null; target.replaceChildren();
-    (button || $("refresh-batches")).focus();
-  }));
-  header.append(heading, headerActions); panel.append(header);
-  for (const revision of [...batch.revisions].sort((a, b) => b.version - a.version)) {
-    const result = revision.analysis; const value = revision.claim;
-    const item = node("article", "revision-card"); item.dataset.version = String(revision.version); item.dataset.batchId = batch.id || batch.batch_id;
-    const title = node("div", "revision-title");
-    title.append(node("strong", "", `v${revision.version}`));
-    title.append(node("span", `status ${revision.is_effective ? "effective" : "historical"}`, revision.is_effective ? "当前记录" : "历史版本"));
-    title.append(node("span", `status ${batchStatus(revision)}`, labels[batchStatus(revision)] || revision.status), node("span", "muted", dateTime(revision.created_at)));
-    const meta = node("div", "revision-meta");
-    meta.append(node("span", "", result.project_name), node("span", "", `${rangeDescription(result)}（北京时间）`),
-      node("span", "", `参考成本 ${money(result.summary.total_cost_usd)} USD`),
-      node("span", "", value.amount === null || value.amount === "" ? "申请金额未填写" : `申请 ${money(value.amount)} ${value.currency}`));
-    item.append(title, meta);
-    if (result.summary_complete == null) item.append(node("p", "field-help frozen-note", "沿用旧记录的冻结用量与说明，未重新判断历史资料完整性。"));
-    if (value.purpose) item.append(node("p", "revision-purpose", value.purpose));
-    if (value.amount_note) item.append(node("p", "revision-purpose", `金额依据：${value.amount_note}`));
-    const actions = node("div", "revision-actions");
-    actions.append(actionButton("下载材料", () => run("正在下载材料…", () => download(batch.id || batch.batch_id, revision.version)), "button small primary"));
-    if (revision.can_edit) actions.append(actionButton("修改报销记录", () => openRevision(batch, revision)));
-    if (revision.can_submit) actions.append(actionButton("标记已提交", () => run("正在更新状态…", () => markStatus(batch, revision, "submitted"))));
-    if (revision.can_reimburse) actions.append(actionButton("标记已报销", () => run("正在更新状态…", () => markStatus(batch, revision, "reimbursed"))));
-    if (revision.can_withdraw) actions.append(actionButton("撤回为草稿", () => openLifecycle("withdraw", batch, revision)));
-    if (revision.can_void) actions.append(actionButton("作废记录", () => openLifecycle("void", batch, revision), "button small danger"));
-    item.append(actions);
-    if (revision.filename) item.append(node("div", "revision-file", revision.filename));
-    panel.append(item);
-  }
-  if (batch.events?.length) {
-    const details = node("details", "scope-details history-details"); details.append(node("summary", "", "操作记录"));
-    const list = node("ol", "audit-list");
-    const actionLabels = {create: "创建记录", revise: "修改记录", withdraw: "撤回为草稿", void: "作废记录", status: "更新状态"};
-    for (const event of [...batch.events].reverse()) {
-      const entry = node("li", "audit-item");
-      const action = event.action === "status" ? `标记为“${labels[event.new_status] || event.new_status}”` : actionLabels[event.action] || "更新记录";
-      entry.append(node("strong", "", action), node("p", "", dateTime(event.created_at)));
-      if (event.reason) entry.append(node("p", "", event.reason));
-      list.append(entry);
-    }
-    details.append(list); panel.append(details);
-  }
-  target.append(panel);
-}
-function openRevision(batch, revision) {
-  if (state.busy) return;
-  clearFeedback();
-  state.revision = {batchId: batch.id || batch.batch_id, version: revision.version, generation: batch.generation,
-    analysis: null, frozen: revision.analysis, filterGeneration: 0, request: 0};
-  $("revision-caption").textContent = `${batch.number} · 修改当前记录`;
-  $("revision-basis").value = "frozen";
-  $("revision-basis").options[1].disabled = !state.ledger;
-  $("revision-filters").hidden = true;
-  for (const [target, source] of [["revision-project", "project-select"]]) {
-    $(target).replaceChildren(...[...$(source).options].map((option) => option.cloneNode(true)));
-    $(target).value = revision.analysis.project_id || $(source).value;
-    if ($(target).selectedIndex < 0) $(target).value = "all";
-  }
-  revisionTimeRange.setIntent(AhaTimeRange.editableIntent(revision.analysis), AhaTimeRange.fromAnalysis(revision.analysis));
-  $("revision-purpose").value = revision.claim.purpose || "";
-  $("revision-amount").value = revision.claim.amount ?? "";
-  $("revision-currency").value = revision.claim.currency;
-  $("revision-note").value = revision.claim.amount_note || "";
-  AhaForms.sync($("revision-dialog"));
-  renderRevisionPreview(revision.analysis, true);
-  $("revision-dialog").showModal(); syncActions();
-}
-function renderRevisionPreview(result, frozen = false) {
-  const summary = result.summary;
-  $("revision-preview").replaceChildren(
-    node("strong", "", !frozen && !hasUsage(summary) ? "当前范围没有可用记录。" : `${counts(summary.record_count)} 条用量 · 参考成本 ${money(summary.total_cost_usd)} USD`),
-    node("p", "field-help", `${result.project_name || "当前项目"} · ${rangeDescription(result)}（北京时间）`),
-  );
-  if (frozen) $("revision-preview").append(node("p", "field-help", result.summary_complete == null
-    ? "沿用旧记录的冻结用量与说明，未重新判断历史资料完整性。" : "保留原记录的时间范围与冻结用量；保存时不会延长范围。"));
-  if (result.pending_count) $("revision-preview").append(node("p", "field-help", `有 ${counts(result.pending_count)} 项用量待核对，合计仅含已核实部分。`));
-  const excluded = result.availability?.excluded_summary?.record_count;
-  if (excluded) $("revision-preview").append(node("p", "field-help", `已排除其他记录占用或待核对的 ${counts(excluded)} 条用量。`));
-}
-async function prepareRevisionPreview() {
-  if (!state.revision) return;
-  const revision = state.revision;
-  state.pendingBatch = null;
-  revision.analysis = null; revision.filterGeneration += 1;
-  $("revision-filters").hidden = $("revision-basis").value === "frozen";
-  if ($("revision-basis").value === "frozen") {
-    renderRevisionPreview(revision.frozen, true); syncActions(); return;
-  }
-  revisionTimeRange.markPending();
-  $("revision-preview").replaceChildren(node("p", "", "正在更新用量…"));
-  const generation = revision.filterGeneration; const request = ++revision.request;
-  const isCurrent = () => state.revision === revision && $("revision-dialog").open && $("revision-basis").value === "current"
-    && generation === revision.filterGeneration && request === revision.request && !state.stopped;
-  let result;
-  try {
-    result = await api(`/api/batches/${encodeURIComponent(revision.batchId)}/analysis`, {
-      classification_revision: state.config.revision, time_range: revisionTimeRange.getIntent(),
-      project_id: $("revision-project").value, base_version: revision.version, expected_generation: revision.generation,
-    }, isCurrent);
-  } catch (error) {
-    if (!isCurrent() && !error.invalidated) return;
-    if (isCurrent()) $("revision-preview").replaceChildren(node("p", "", "预览未完成，请调整条件后更新用量。"));
-    throw error;
-  }
-  if (!isCurrent()) return;
-  revision.analysis = result;
-  if (result.time_range?.resolved_at) state.now = result.time_range.resolved_at;
-  revisionTimeRange.setResolved(AhaTimeRange.fromAnalysis(result));
-  renderRevisionPreview(result); syncActions();
-}
-function openLifecycle(action, batch, revision = null) {
-  if (state.busy) return;
-  clearFeedback();
-  const settings = {
-    withdraw: {title: "撤回为草稿", reason: "撤回原因", confirm: "确认撤回", description: "撤回后成为草稿，用量仍由此记录占用。"},
-    void: {title: "作废记录", reason: "作废原因", confirm: "确认作废", description: "作废后用量可供其他报销记录使用，历史记录和材料仍保留。"},
-  }[action];
-  state.lifecycle = {action, batchId: batch.id || batch.batch_id, generation: batch.generation, signature: null, key: null};
-  $("lifecycle-title").textContent = settings.title;
-  $("lifecycle-description").textContent = settings.description;
-  $("lifecycle-reason-label").textContent = settings.reason;
-  $("lifecycle-submit").textContent = settings.confirm;
-  $("lifecycle-submit").classList.toggle("danger", action === "void");
-  initializeConfirmationReason($("lifecycle-reason"));
-  $("lifecycle-summary").replaceChildren(node("strong", "", batch.number), node("span", "", `${batch.project_name} · ${labels[batchStatus(batch)] || "待核对"}`));
-  $("lifecycle-dialog").showModal();
-}
-async function saveLifecycle() {
-  const operation = state.lifecycle;
-  if (!operation) throw new Error("请重新选择记录后操作。");
-  const reason = $("lifecycle-reason").value.trim();
-  if (!reason) throw new Error("请填写操作原因。");
-  const body = {reason, expected_generation: operation.generation};
-  const signature = JSON.stringify(body);
-  if (signature !== operation.signature) { operation.key = crypto.randomUUID(); operation.signature = signature; }
-  body.idempotency_key = operation.key;
-  await api(`/api/batches/${encodeURIComponent(operation.batchId)}/${operation.action}`, body);
-  $("lifecycle-dialog").close(); state.lifecycle = null;
-  invalidate("记录已更新，请更新预览");
-  await refreshBatches();
-  if (state.ledger) await analyze();
-  notify({withdraw: "已撤回为草稿。", void: "已作废，用量已释放。"}[operation.action]);
 }
 function renderEmptyRange(result) {
   const coverage = state.ledger?.coverage;
@@ -2167,11 +1724,9 @@ function renderEmptyRange(result) {
 }
 async function viewAllHistory() {
   $("project-select").value = "all";
-  $("availability-mode").value = "all";
   AhaForms.sync();
   timeRange.setIntent({kind: "preset", preset: "all", follow_now: false});
   await analyze();
-  notify("已显示全部历史。需要申请报销时，请切换到“可用用量”。", "info");
 }
 function currentSource(kind) { return state.sources.find((source) => source.kind === kind && source.configured); }
 function sourceSettingsActive(settings) {
@@ -2489,7 +2044,7 @@ async function initialize() {
   }
   const generation = state.syncGeneration;
   const isCurrent = () => state.syncGeneration === generation && !state.stopped;
-  await Promise.all([refreshProjects(isCurrent), refreshReconciliations(isCurrent), refreshBatches()]);
+  await Promise.all([refreshProjects(isCurrent), refreshReconciliations(isCurrent)]);
   if (isCurrent()) await analyze();
 }
 const reconciliationFilters = {
@@ -2737,8 +2292,8 @@ function renderReconciliationDetail(view, target, entry) {
     facts.append(node("p", "", `已保存目录：${entry.current_cwd || "未提供"}`),
       node("p", "", `本次目录：${entry.candidate_cwd || (entry.candidate_status === "conflict" ? "存在多个不同目录，尚无法确定" : "当前电脑未找到唯一目录")}`));
   }
-  if (entry.current_cost_usd != null) facts.append(node("p", "", `当前参考成本：${money(entry.current_cost_usd)} USD`));
-  if (entry.candidate_cost_usd != null) facts.append(node("p", "", `候选参考成本：${money(entry.candidate_cost_usd)} USD`));
+  if (entry.current_cost_usd != null) facts.append(node("p", "", `当前参考费用：${money(entry.current_cost_usd)} USD`));
+  if (entry.candidate_cost_usd != null) facts.append(node("p", "", `候选参考费用：${money(entry.candidate_cost_usd)} USD`));
   if (entry.type === "native_uncertain" && entry.pending_reason) {
     facts.append(node("p", "", sourceIssueLabels[entry.pending_reason] || "该条用量的依据还无法核实。"));
   }
@@ -2750,7 +2305,7 @@ function renderReconciliationDetail(view, target, entry) {
     if (value && typeof value === "object") {
       const summary = value.summary || value;
       const parts = [value.source_name || value.source?.name];
-      if (summary.total_cost_usd != null) parts.push(`参考成本 ${money(summary.total_cost_usd)} USD`);
+      if (summary.total_cost_usd != null) parts.push(`参考费用 ${money(summary.total_cost_usd)} USD`);
       if (summary.request_count != null || summary.record_count != null) parts.push(`${counts(summary.request_count ?? summary.record_count)} 条记录`);
       if (summary.created_at != null) parts.push(dateTime(Number(summary.created_at) * 1000, true));
       if (summary.session_id) parts.push(`会话 ${summary.session_id}`);
@@ -2799,13 +2354,13 @@ function reconciliationBatchSummary(preview) {
   const {count, candidate_count: candidateCount, current_cost_usd: currentCost, candidate_cost_usd: candidateCost} = preview;
   if (!Number.isInteger(candidateCount) || candidateCount < 0 || candidateCount > count
       || (candidateCount > 0 && [currentCost, candidateCost].some((value) => typeof value !== "string" || !value.trim()))) {
-    throw new Error("无法显示本批核对的参考成本影响，请重新预览。");
+    throw new Error("无法显示本批核对的参考费用影响，请重新预览。");
   }
   const total = `将确认 ${counts(count)} 项`;
-  if (!candidateCount) return `${total}，均沿用已入账的历史用量和参考成本。`;
-  const effect = `${counts(candidateCount)} 项采用 Codex 原生候选的发生时间、用量和参考成本，参考成本合计由 ${money(currentCost)} USD 调整为 ${money(candidateCost)} USD。`;
+  if (!candidateCount) return `${total}，均沿用已入账的历史用量和参考费用。`;
+  const effect = `${counts(candidateCount)} 项采用 Codex 原生候选的发生时间、用量和参考费用，参考费用合计由 ${money(currentCost)} USD 调整为 ${money(candidateCost)} USD。`;
   const historicalCount = count - candidateCount;
-  const retained = historicalCount ? `${counts(historicalCount)} 项沿用已入账的历史用量和参考成本。` : "";
+  const retained = historicalCount ? `${counts(historicalCount)} 项沿用已入账的历史用量和参考费用。` : "";
   return `${total}。${effect}${retained}`;
 }
 async function previewReconciliationBatch(view) {
@@ -2925,8 +2480,8 @@ document.querySelectorAll("[data-page]").forEach((button) => button.addEventList
   if (button.dataset.page === "projects") void run("正在读取项目费用与归属…", refreshAssociations);
 }));
 document.querySelectorAll("[data-close]").forEach((button) => button.addEventListener("click", () => $(button.dataset.close).close()));
-for (const id of ["project-select", "availability-mode"]) $(id).addEventListener("change", async () => {
-  // Let the segmented control finish moving focus before run locks inputs.
+$("project-select").addEventListener("change", async () => {
+  // Let the select synchronize its trigger before run locks inputs.
   await Promise.resolve();
   if (state.stopped) return;
   if (!state.ledger || state.busy) invalidate();
@@ -3100,7 +2655,7 @@ $("reconciliation-batch-form").addEventListener("submit", (event) => {
   if (preview) void commitReconciliation(view, "/api/reconciliations/batch",
     {...preview.selection, preview_hash: preview.hash, reason: $("reconciliation-batch-reason").value.trim()}, preview.attempt);
 });
-for (const id of ["analyze", "refresh-availability"]) $(id).addEventListener("click", () => run("正在更新预览…", analyze));
+$("analyze").addEventListener("click", () => run("正在更新预览…", analyze));
 $("new-project").addEventListener("click", () => openProject());
 $("refresh-directories").addEventListener("click", () => { void refreshProjectDirectories(); });
 for (const [action, label, fallback] of [
@@ -3213,52 +2768,6 @@ $("clear-selection").addEventListener("click", () => { state.selected.clear(); r
 $("session-scope").addEventListener("change", renderAssignmentMode);
 $("assignment-project").addEventListener("change", renderAssignmentMode);
 $("assign").addEventListener("click", () => run("正在分配项目…", applyAssignment));
-$("open-claim").addEventListener("click", openClaimDialog);
-$("claim-refresh-preview").addEventListener("click", () => { void refreshClaimPreview(); });
-$("claim-dialog").addEventListener("cancel", (event) => {
-  if (state.busy) event.preventDefault();
-});
-$("claim-dialog").addEventListener("close", () => {
-  if ($("claim-dialog").open) return;
-  state.claimAnalysis = null;
-  syncClaimActions();
-  if (state.stopped || state.activePage !== "usage") return;
-  const focused = document.activeElement;
-  const trigger = $("open-claim");
-  if (focused === document.body || focused === $("claim-dialog") || (focused === trigger && trigger.disabled)) {
-    (trigger.disabled ? $("main") : trigger).focus({preventScroll: true});
-  }
-});
-$("claim-form").addEventListener("submit", (event) => { event.preventDefault(); submitClaim(); });
-for (const id of ["claim-amount", "claim-note"]) $(id).addEventListener("input", () => {
-  $(id).removeAttribute("aria-invalid");
-});
-$("confirm-batch").addEventListener("click", () => run("正在更新预览…", async () => {
-  const batchId = state.pendingBatch?.batchId;
-  $("overlap-dialog").close(); state.pendingBatch = null;
-  if (batchId) { await showBatch(batchId); notify("请重新打开当前报销记录进行修改。", "info"); }
-  else await analyze();
-}));
-$("refresh-batches").addEventListener("click", () => run("正在刷新报销记录…", refreshBatches));
-$("revision-basis").addEventListener("change", () => run("正在重新选择用量…", prepareRevisionPreview));
-$("revision-analyze").addEventListener("click", () => run("正在更新用量…", prepareRevisionPreview));
-$("revision-project").addEventListener("change", () => {
-  invalidateRevision("条件已更改，请点击“更新用量”。");
-  syncActions();
-});
-$("revision-dialog").addEventListener("close", () => { state.revision = null; syncActions(); });
-$("revision-form").addEventListener("submit", (event) => {
-  event.preventDefault(); run("正在保存修改…", () => {
-    if (!state.revision) throw new Error("请重新打开报销记录。");
-    const payload = {base_version: state.revision.version, expected_generation: state.revision.generation, claim: claim("revision")};
-    if ($("revision-basis").value === "current") {
-      if (!state.revision.analysis) throw new Error("请重新选择用量并确认预览。");
-      payload.analysis_id = state.revision.analysis.analysis_id;
-    }
-    return prepareBatch(payload, state.revision.batchId);
-  });
-});
-$("lifecycle-form").addEventListener("submit", (event) => { event.preventDefault(); run("正在更新报销记录…", saveLifecycle); });
 const shutdown = () => run("正在退出…", async () => {
   await api("/api/shutdown", {});
   state.stopped = true;
