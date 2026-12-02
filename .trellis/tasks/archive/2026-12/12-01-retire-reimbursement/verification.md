@@ -33,3 +33,11 @@
 ## 清理
 
 盘点项目根目录、WSL 和 Windows 任务临时目录，核对任务标记及测试服务退出。删除本任务的合成账本、隔离 Python、浏览器验收文件、构建中间物和临时发布验证对象。这次收尾移除文件 1,955,007,199 字节，约 1.82 GiB。保全已有项目资料、早于本任务的缓存、任务记录和 Windows 桌面成品。清理后再次计算桌面 SHA256，结果一致。
+
+## v0.11.0 正式成品
+
+- 2026 年 12 月 2 日北京时间 09:20，发布工作流确认正式公开。标签与构建信息均指向发布 PR 的合并提交 `4913748e39a09129420ab51afbe6f4cda37e2dc8`。Windows 目录版和单文件版各通过 20 项自动验收，构建使用 Windows x64、Python 3.15.2 和 SQLite 3.53.4。 [发布工作流](https://github.com/NightingaleWK/aha/actions/runs/46784234462) · [发布页](https://github.com/NightingaleWK/aha/releases/tag/v0.11.0)
+- 从公开链接下载的完整 EXE 共 12,969,970 字节。独立计算 SHA256 为 `4fc13fa7c0f1298e6c6550ae495d8f2e126fc07cab2a2f420eadebcb88dc5b45`，与公开校验清单、构建信息及实际 Windows 桌面的 `aha.exe` 一致。 [单文件 EXE](https://github.com/NightingaleWK/aha/releases/download/v0.11.0/aha-0.11.0-windows-x64.exe) · [SHA256 校验清单](https://github.com/NightingaleWK/aha/releases/download/v0.11.0/SHA256SUMS.txt) · [构建信息](https://github.com/NightingaleWK/aha/releases/download/v0.11.0/build-info.json)
+- 公开下载的成品和桌面副本各通过 21 项 Windows 原生检查，覆盖 PE 和运行版本、统计、完整备份、旧备份恢复、旧报销路由退役、复开和退出。两次用公开 v0.10.0 生成的 schema 7 合成备份验证恢复到 schema 8，历史记录和三个原 ZIP 的字节完整保留。
+- 从桌面 EXE 直接打开另一份 schema 7 合成账本，升级到 schema 8 并生成包含三个原 ZIP 的回退备份。使用 Windows Chrome 158.0.8127.89 核对 3 次请求、90 Token 和 0.0003915 USD，以及按日、模型、逐条记录、项目费用下钻和周期统计的入口。退出后核对实例描述符和端口已清理。
+- 核对项目根目录和 Windows 验收目录，确认相关实例均已退出。删除下载验证副本、合成账本、Windows QA 环境和浏览器临时文件，清理前占用约 240 MiB。清理后用 Windows 再次核对桌面成品的版本和 SHA256。

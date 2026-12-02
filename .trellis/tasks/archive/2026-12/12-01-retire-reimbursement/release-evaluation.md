@@ -18,3 +18,7 @@ GitHub Releases 的最新公开版本为 [v0.10.0](https://github.com/Nightingal
 - [GitHub Windows 预检](https://github.com/NightingaleWK/aha/actions/runs/46778362657) 检出同一源码，使用 Python 3.15.2、SQLite 3.53.4 及固定依赖，目录版和单文件版均通过。归档传输核对 GitHub 摘要 `sha256:65a02dedb36a2a4c5e1db7c8a2af462472344d6cbf5e5fb79b730ebbf78cac51`。
 - 本机用下载的成品复验。单文件 SHA256 为 `bdf897ce73b18370f6c5ca17a54508469674af5ece88bbef3576ec1863cbb99a`，PE 版本为功能分支的 0.10.0。原生恢复、浏览器、Excel 与 A4 PDF 通过。维护者确认托盘三项均正常，退出后验收实例已清理运行描述符。 [托盘确认](research/tray-owner-confirmation.json)
 - 回执绑定本次真实预检源码、成品及构建运行时。正式 v0.11.0 版本由后续 Release Please 发布 PR 生成，并以该 PR 合并后的版本和产物执行正式构建验证。
+
+## 正式发布
+
+维护者确认现在发布 v0.11.0，授权合入功能 PR #25 和 Release Please 发布 PR。两个 PR 的最终提交均通过 Windows CI。2026 年 12 月 2 日，正式 v0.11.0 在 GitHub 公开，发布工作流确认状态为 `published`，公开的最新版本入口已指向 v0.11.0。 [功能 PR #25](https://github.com/NightingaleWK/aha/pull/25) · [发布 PR #26](https://github.com/NightingaleWK/aha/pull/26) · [正式发布页](https://github.com/NightingaleWK/aha/releases/tag/v0.11.0)
