@@ -11,6 +11,11 @@ window.AhaQuotaCycles = (() => {
   };
   const percentFormat = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
   const axisFormat = new Intl.NumberFormat("zh-CN", {notation: "compact", maximumFractionDigits: 1});
+  const axisDateFormat = new Intl.DateTimeFormat("zh-CN", {timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit"});
+  const hourMs = 60 * 60 * 1000;
+  const quotaGapMs = 4 * hourMs;
+  const dayMs = 24 * hourMs;
+  const beijingOffsetMs = 8 * hourMs;
   const catalogSize = 12;
   const comparisonSize = 24;
   const pageSize = 50;
@@ -20,6 +25,13 @@ window.AhaQuotaCycles = (() => {
   }
   function instant(value) {
     return value ? Date.parse(value) : NaN;
+  }
+  function hasQuotaGap(earlier, later) {
+    const elapsed = later.time - earlier.time;
+    if (elapsed !== quotaGapMs) return elapsed > quotaGapMs;
+    // Date.parse truncates the sub-millisecond part carried by the quota API.
+    const microseconds = (point) => point.stamp.match(/\.\d{3}(\d{3})/)?.[1] || "000";
+    return microseconds(later) > microseconds(earlier);
   }
   function elapsed(seconds) {
     if (seconds == null) return "—";
@@ -637,6 +649,56 @@ window.AhaQuotaCycles = (() => {
       text("chart-caption", isQuota && end ? formattedCount(trendPoints.length) + " 个采样点" : "");
       drawTrend();
     }
+    function drawTrendTimes(ctx, start, end, x, bottom, isQuota) {
+      const left = x(start);
+      const right = x(end);
+      const startLabel = compactTime(new Date(start).toISOString());
+      const endLabel = compactTime(new Date(end).toISOString());
+      const labelGap = 8;
+      const startEdge = left + ctx.measureText(startLabel).width;
+      const endEdge = right - ctx.measureText(endLabel).width;
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+      ctx.fillText(startLabel, left, bottom + 8);
+      if (end - start <= 1000 || startEdge + labelGap > endEdge) return;
+      ctx.textAlign = "right";
+      ctx.fillText(endLabel, right, bottom + 8);
+      if (!isQuota) return;
+
+      const firstMidnight = (Math.floor((start + beijingOffsetMs) / dayMs) + 1) * dayMs - beijingOffsetMs;
+      const dayWidth = x(start + dayMs) - left;
+      const tickDays = Math.max(1, Math.ceil((ctx.measureText("00/00").width + labelGap) / dayWidth));
+      let nextLabelLeft = startEdge + labelGap;
+      ctx.textAlign = "center";
+      for (let at = firstMidnight; at < end; at += tickDays * dayMs) {
+        const position = x(at);
+        const label = axisDateFormat.format(at);
+        const halfWidth = ctx.measureText(label).width / 2;
+        if (position + halfWidth + labelGap > endEdge) break;
+        if (position - halfWidth < nextLabelLeft) continue;
+        ctx.beginPath();
+        ctx.moveTo(position, bottom);
+        ctx.lineTo(position, bottom + 4);
+        ctx.stroke();
+        ctx.fillText(label, position, bottom + 8);
+        nextLabelLeft = position + halfWidth + labelGap;
+      }
+    }
+    function drawTrendArea(ctx, points, bottom) {
+      if (points.length < 2) return;
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let index = 1; index < points.length; index += 1) {
+        const point = points[index];
+        ctx.lineTo(point.x, points[index - 1].y);
+        ctx.lineTo(point.x, point.y);
+      }
+      ctx.stroke();
+      ctx.lineTo(points.at(-1).x, bottom);
+      ctx.lineTo(points[0].x, bottom);
+      ctx.closePath();
+      ctx.fill();
+    }
     function drawTrend() {
       if (!active() || !trendPoints.length || !trendCanvas.getContext) return;
       const bounds = trendCanvas.getBoundingClientRect();
@@ -669,34 +731,21 @@ window.AhaQuotaCycles = (() => {
         ctx.fillText(label(max * fraction), left - 6, ordinate);
         ctx.beginPath(); ctx.moveTo(left, ordinate); ctx.lineTo(right, ordinate); ctx.stroke();
       }
-      ctx.textBaseline = "top"; ctx.textAlign = "left";
-      ctx.fillText(compactTime(new Date(start).toISOString()), left, bottom + 8);
-      if (end - start > 1000) {
-        ctx.textAlign = "right";
-        ctx.fillText(compactTime(new Date(end).toISOString()), right, bottom + 8);
-      }
+      drawTrendTimes(ctx, start, end, x, bottom, isQuota);
       plotted = trendPoints.map((point) => ({...point, x: x(point.time), y: y(point.value)}));
-      ctx.lineWidth = 2; ctx.strokeStyle = "#235744"; ctx.fillStyle = "#235744";
-      if (!isQuota) {
-        const firstPoint = plotted[0];
-        const lastPoint = plotted.at(-1);
-        ctx.beginPath();
-        ctx.moveTo(left, bottom);
-        ctx.lineTo(firstPoint.x, bottom);
-        ctx.lineTo(firstPoint.x, firstPoint.y);
+      ctx.lineWidth = 2; ctx.strokeStyle = "#235744"; ctx.fillStyle = "#e6eee2";
+      if (isQuota) {
+        let runStart = 0;
         for (let index = 1; index < plotted.length; index += 1) {
-          const point = plotted[index];
-          ctx.lineTo(point.x, plotted[index - 1].y);
-          ctx.lineTo(point.x, point.y);
+          if (!hasQuotaGap(plotted[index - 1], plotted[index])) continue;
+          drawTrendArea(ctx, plotted.slice(runStart, index), bottom);
+          runStart = index;
         }
-        ctx.lineTo(right, lastPoint.y);
-        ctx.stroke();
-        ctx.lineTo(right, bottom);
-        ctx.closePath();
-        ctx.fillStyle = "#e6eee2";
-        ctx.fill();
-        ctx.fillStyle = "#235744";
+        drawTrendArea(ctx, plotted.slice(runStart), bottom);
+      } else {
+        drawTrendArea(ctx, [{x: left, y: bottom}, ...plotted, {x: right, y: plotted.at(-1).y}], bottom);
       }
+      ctx.fillStyle = "#235744";
       for (const [index, point] of plotted.entries()) {
         ctx.beginPath();
         ctx.arc(point.x, point.y, index === keyboardIndex ? 4.5 : 2.4, 0, 2 * Math.PI);
@@ -735,16 +784,40 @@ window.AhaQuotaCycles = (() => {
       showTrendPoint(keyboardIndex, true);
     });
     trendCanvas.addEventListener("pointermove", (event) => {
-      if (!active() || !plotted.length || keyboardIndex >= 0) return;
-      const offset = event.clientX - trendCanvas.getBoundingClientRect().left;
-      let closest = 0;
-      for (let index = 1; index < plotted.length; index += 1) {
-        if (Math.abs(plotted[index].x - offset) < Math.abs(plotted[closest].x - offset)) closest = index;
+      if (!active() || !plotted.length) return;
+      const bounds = trendCanvas.getBoundingClientRect();
+      const offset = event.clientX - bounds.left;
+      const after = plotted.findIndex((point) => point.x >= offset);
+      if (state.metric === "quota") {
+        const ordinate = event.clientY - bounds.top;
+        let hit = -1;
+        let hitDistance = 4;
+        for (const [index, point] of plotted.entries()) {
+          const distance = Math.hypot(point.x - offset, point.y - ordinate);
+          if (distance < hitDistance) {
+            hit = index;
+            hitDistance = distance;
+          }
+        }
+        if (hit >= 0) {
+          showTrendPoint(hit);
+          return;
+        }
+        const observed = after >= 0 && plotted[after].x === offset;
+        if (!observed && (after <= 0 || hasQuotaGap(plotted[after - 1], plotted[after]))) {
+          message("trend-tip", "此处缺少周额度采样。");
+          return;
+        }
+      }
+      let closest = after < 0 ? plotted.length - 1 : after;
+      if (after > 0 && offset - plotted[after - 1].x <= plotted[after].x - offset) {
+        closest = after - 1;
       }
       showTrendPoint(closest);
     });
     trendCanvas.addEventListener("pointerleave", () => {
       if (keyboardIndex < 0) $("trend-tip").hidden = true;
+      else showTrendPoint(keyboardIndex);
     });
 
     function openDialog(id, trigger) {

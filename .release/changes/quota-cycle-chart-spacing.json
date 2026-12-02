@@ -1,0 +1,8 @@
+{
+  "id": "quota-cycle-chart-spacing",
+  "kind": "improvement",
+  "title": "优化周期统计走势与提示间距",
+  "description": "周额度采用与 Token、请求数一致的阶梯样式，增加日期刻度并留出采样空档。待核对提示和用量明细表头之间增加留白。",
+  "highlight": false,
+  "upgrade_notes": []
+}
