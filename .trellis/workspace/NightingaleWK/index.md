@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 34
+- **Total Sessions**: 35
 - **Last Active**: 2026-12-02
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~948 | Active |
+| `journal-1.md` | ~970 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 35 | 2026-12-02 | 周期统计走势与提示间距 | `6c7e861` | `codex/quota-cycle-chart-spacing` |
 | 34 | 2026-12-02 | 移除报销并统一用量统计 | `8e69a89` | `codex/retire-reimbursement` |
 | 33 | 2026-12-01 | 周期统计与 v0.10.0 本机验收 | `329a847`, `8420879` | `codex/codex-quota-cycles` |
 | 32 | 2026-11-30 | 隐藏未绑定目录与 v0.9.0 验收 | `b974c7f475f4bd37142258aad41fc6703c7cb9ac` | `main` |
