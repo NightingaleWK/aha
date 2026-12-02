@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "version": "0.11.0",
+  "base_sha": "dc6e67804c7fdff1af31f46010475a58ca5d7f9d",
+  "previous_tag": "v0.10.0",
+  "fragment_ids": [
+    "retire-reimbursement"
+  ],
+  "notes_sha256": "fffe585654741fde4bd68dbf744140fc0dc76dfd80a195a3d02fe3c34dbd22eb"
+}
