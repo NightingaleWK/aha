@@ -10,10 +10,10 @@ RequestHandler.log_message 和 LocalHTTPServer.handle_error 关闭原始访问/t
 
 ## 库内事件
 
-batches.py 的 batch_events、ledger.py 的 reconciliation_events，以及逐笔归属的 project_assignment_events 记录原因、主体、时间和结果。归属事件与持久关系/投影、批次事件与有效版/占用、各自幂等和统计在同一权威事务提交；当前状态仍由业务表管理，不声称仅靠事件回放。
+ledger.py 的 reconciliation_events 以及逐笔归属的 project_assignment_events 记录原因、主体、时间和结果。归属事件、持久关系、投影、幂等和统计在同一权威事务提交。旧 batch_events 随原报销资料归档。
 
 事件只写本地，分享包使用 evidence 的允许投影，不导出整份事件表、目录规则或源配置。同步无变化时不为每条事实追加重复观察，避免运行频率使本地资料成倍膨胀。
 
 ## 验证
 
-test_http/test_http_cli 检查认证和退出；test_batches 检查生命周期/幂等/原包；test_storage检查同步失败和最近成功时间；test_rebuild_trial_data检查保全与恢复。技术成功、状态日志或HTTP200不代表正式报销或到账。
+test_http/test_http_cli 检查认证和退出；test_backup 检查旧档恢复、原包和错误边界；test_storage检查同步失败和最近成功时间；test_rebuild_trial_data检查保全与恢复。

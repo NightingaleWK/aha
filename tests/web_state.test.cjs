@@ -117,7 +117,7 @@ function page() {
   const evaluate = (code) => vm.runInContext(code, context);
   evaluate(`state.busy = false; state.ledger = {};
     state.sources = [{kind: "windows", configured: true, root: "C:\\\\Example\\\\.codex", status: "ready"}];
-    state.analysis = {analysis_id: "old", availability_mode: "available"};`);
+    state.analysis = {analysis_id: "old"};`);
   return {
     evaluate,
     statusReply(result) { statusReply({ok: true, json: async () => result}); },
@@ -330,7 +330,7 @@ test("terminal success or review invalidates old previews even when refresh fail
     const app = page();
     app.evaluate(`state.busy = true;
       state.ledger = {counts: {}, coverage: {}, last_successful_sync_at: "2026-10-02T02:47:00Z"};
-      state.analysis = {analysis_id: "old"}; state.pendingBatch = {signature: "old"};
+      state.analysis = {analysis_id: "old"};
       refreshLedger = async () => { throw new Error("刷新连接中断。"); };
       refreshProjects = async () => {}; refreshReconciliations = async () => {};`);
     const retry = app.evaluate("loadSource()");
@@ -338,10 +338,8 @@ test("terminal success or review invalidates old previews even when refresh fail
     await retry;
     if (status === "failed") {
       assert.equal(app.evaluate("state.analysis.analysis_id"), "old");
-      assert.equal(app.evaluate("state.pendingBatch.signature"), "old");
     } else {
       assert.equal(app.evaluate("state.analysis"), null);
-      assert.equal(app.evaluate("state.pendingBatch"), null);
     }
     assert.equal(app.evaluate('$("notice").children[0].textContent'), "刷新连接中断。");
   }
@@ -472,7 +470,7 @@ test("an in-flight poll for an old binding cannot replace newly discovered sourc
 test("initialization failure cannot abandon a running job or leave sync disabled", async () => {
   const app = page();
   app.evaluate(`refreshProjects = async () => { throw new Error("项目加载失败。"); };
-    refreshReconciliations = async () => {}; refreshBatches = async () => {};
+    refreshReconciliations = async () => {};
     refreshLedger = async () => {};`);
   app.statusReply({csrf_token: "token", today: "2026-10-03", version: "test", ledger: {
     counts: {}, coverage: {}, last_successful_sync_at: "2026-10-02T02:47:00Z"
@@ -490,10 +488,10 @@ test("sync completion during initial analysis schedules a fresh preview", async 
   const app = page();
   app.evaluate(`state.busy = true;
     refreshProjects = async () => {}; refreshReconciliations = async () => {};
-    refreshBatches = async () => {}; refreshLedger = async () => {};
+    refreshLedger = async () => {};
     timeRange.getIntent = () => ({}); timeRange.setResolved = () => {};
     AhaTimeRange.fromAnalysis = () => null; AhaTimeRange.describe = () => "";
-    renderAvailability = () => {}; renderTimeCoverage = () => {}; renderPreview = async () => {};`);
+    renderPreview = async () => {};`);
   app.statusReply({csrf_token: "token", today: "2026-10-03", version: "test", ledger: {
     counts: {}, coverage: {}, last_successful_sync_at: "2026-10-02T02:47:00Z"
   }, sync: {id: "startup", status: "running"}});
@@ -502,7 +500,7 @@ test("sync completion during initial analysis schedules a fresh preview", async 
   await new Promise((resolve) => setImmediate(resolve));
   app.replyTo("/api/analysis", true, {analysis_id: "obsolete"});
   await new Promise((resolve) => setImmediate(resolve));
-  app.replyTo("/api/analysis", true, {analysis_id: "fresh", availability_mode: "available",
+  app.replyTo("/api/analysis", true, {analysis_id: "fresh",
     project_name: "全部项目", start_date: "2026-10-01", end_date: "2026-10-03",
     summary: {record_count: 1, total_cost_usd: "1"}});
   await new Promise((resolve) => setImmediate(resolve));
@@ -515,7 +513,7 @@ test("manual sync during slow initialization does not start another startup sync
   app.evaluate(`state.busy = true; let projectCalls = 0;
     refreshProjects = () => ++projectCalls === 1
       ? new Promise((resolve) => { globalThis.unblockInitialization = resolve; }) : Promise.resolve();
-    refreshReconciliations = async () => {}; refreshBatches = async () => {};
+    refreshReconciliations = async () => {};
     refreshLedger = async () => {}; analyze = async () => { state.syncPreviewPending = false; };`);
   app.statusReply({csrf_token: "token", today: "2026-10-03", version: "test", ledger: {
     counts: {}, coverage: {}, last_successful_sync_at: "2026-10-02T02:47:00Z"
@@ -534,7 +532,7 @@ test("late initialization refreshes cannot replace newer sync results or report 
   for (const staleFails of [false, true]) {
     const app = page();
     app.evaluate(`state.busy = true; $("notice").hidden = true;
-      refreshBatches = async () => {}; analyze = async () => {
+      analyze = async () => {
         state.syncPreviewPending = false; state.analysis = {analysis_id: "fresh"};
       };`);
     app.statusReply({csrf_token: "token", today: "2026-10-03", version: "test", ledger: {
@@ -581,22 +579,20 @@ test("a late ledger refresh cannot replace newer data or invalidate its preview"
 
 function replacePreview(app) {
   app.evaluate(`invalidate();
-    state.analysis = {analysis_id: "new", availability_mode: "available"};
-    state.pendingBatch = {signature: "new-save"};
+    state.analysis = {analysis_id: "new"};
     state.rows = [{record_key: "new-member"}];`);
 }
 
 function assertNewPreview(app) {
   assert.equal(app.evaluate("state.analysis?.analysis_id"), "new");
-  assert.equal(app.evaluate("state.pendingBatch?.signature"), "new-save");
   assert.equal(app.evaluate("state.rows[0]?.record_key"), "new-member");
 }
 
-test("a stale detail failure cannot invalidate a newer preview or save identity", async () => {
+test("a stale detail conflict cannot invalidate a newer preview or its rows", async () => {
   const app = page();
   const response = app.evaluate("renderPreview()");
   replacePreview(app);
-  app.reply(false, {code: "availability_changed", message: "obsolete selection"});
+  app.reply(false, {code: "analysis_expired", message: "obsolete selection"});
   await response;
   assertNewPreview(app);
 });
@@ -619,46 +615,101 @@ test("a stale connection error does not surface after a filter change", async ()
   assertNewPreview(app);
 });
 
-test("a current detail 409 still clears analysis, revision and save identity", async () => {
+test("a current detail conflict clears the expired analysis and resets pagination and selection", async () => {
   const app = page();
-  app.evaluate(`state.pendingBatch = {signature: "old-save"};
-    state.revision = {analysis: {analysis_id: "revision"}, filterGeneration: 0};
-    $("revision-basis").value = "current";`);
+  app.evaluate(`state.page = 2; state.nextCursor = "next";
+    state.selected.set("old-member", {record_key: "old-member"});
+    state.rows = [{record_key: "old-member"}];`);
   const response = app.evaluate("renderPreview()");
-  app.reply(false, {code: "availability_changed", message: "current selection changed"});
-  await assert.rejects(response, (error) => error.code === "availability_changed" && error.invalidated);
+  app.reply(false, {code: "analysis_expired", message: "当前用量已变化。"});
+  await assert.rejects(response, (error) => error.code === "analysis_expired" && error.invalidated);
   assert.equal(app.evaluate("state.analysis"), null);
-  assert.equal(app.evaluate("state.revision.analysis"), null);
-  assert.equal(app.evaluate("state.pendingBatch"), null);
-  assert.equal(app.evaluate('$("save-revision").disabled'), true);
+  assert.equal(app.evaluate("state.rows.length"), 0);
+  assert.equal(app.evaluate("state.selected.size"), 0);
+  assert.equal(app.evaluate("state.page"), 1);
+  assert.equal(app.evaluate('$("view-details").disabled'), true);
 });
 
-test("project and availability changes automatically use the home range and refresh all views", async () => {
+test("changing the project uses the existing time range and reloads usage", async () => {
   const app = page();
-  app.evaluate('$("project-select").value = "p1"; $("availability-mode").value = "available"; $("project-select").emit("change");');
+  app.evaluate('$("project-select").value = "p1"; $("project-select").emit("change");');
   await new Promise((resolve) => setImmediate(resolve));
   const request = app.pendingRequests().find((item) => item.url === "/api/analysis");
   assert.deepEqual(JSON.parse(request.options.body), {
     classification_revision: 0,
     time_range: {kind: "preset", preset: "last_14d", follow_now: true},
-    project_id: "p1", availability_mode: "available",
+    project_id: "p1",
   });
   assert.equal(app.evaluate("state.analysis"), null);
   app.replyTo("/api/analysis", true, {analysis_id: "p1", project_name: "项目",
-    start_date: "2026-11-10", end_date: "2026-11-24", summary: {record_count: 0, total_cost_usd: "0"}, availability_mode: "available"});
+    start_date: "2026-11-10", end_date: "2026-11-24", summary: {record_count: 0, total_cost_usd: "0"}});
   await new Promise((resolve) => setImmediate(resolve));
   app.replyTo("/api/analysis/p1/trend", true, {grain: "day", points: []});
   app.replyTo("/api/analysis/p1/details?kind=daily&size=50", true, {rows: [], total: 0});
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(app.evaluate("state.analysis.analysis_id"), "p1");
   assert.equal(app.evaluate('$("analyze").hidden'), true);
-  app.evaluate('$("availability-mode").value = "all"; $("availability-mode").emit("change");');
+  app.evaluate('$("project-select").value = "all"; $("project-select").emit("change");');
   await new Promise((resolve) => setImmediate(resolve));
   const allRequest = app.pendingRequests().find((item) => item.url === "/api/analysis");
-  assert.equal(JSON.parse(allRequest.options.body).availability_mode, "all");
+  assert.deepEqual(JSON.parse(allRequest.options.body), {
+    classification_revision: 0,
+    time_range: {kind: "preset", preset: "last_14d", follow_now: true},
+    project_id: "all",
+  });
   app.disconnectTo("/api/analysis");
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(app.evaluate('$("analyze").hidden'), false);
+});
+
+test("the workbench keeps the statistics navigation and makes no reimbursement requests at startup", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../src/aha/web/index.html"), "utf8");
+  assert.deepEqual([...html.matchAll(/data-page="([^"]+)"/g)].map(([, name]) => name), ["usage", "quota", "projects"]);
+  assert.doesNotMatch(html, /id="(?:availability-mode|open-claim|claim-dialog|revision-dialog|lifecycle-dialog)"/);
+  const app = page();
+  app.statusReply({csrf_token: "token", version: "test", ledger: {}, sources: []});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(app.pendingUrls().sort(), ["/api/projects", "/api/reconciliations/summary"]);
+  app.replyTo("/api/projects", true, {revision: 0, projects: []});
+  app.replyTo("/api/reconciliations/summary", true, {pending_count: 0});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(app.pendingUrls(), ["/api/analysis"]);
+});
+
+test("minute-filtered analysis displays verified totals and identifies pending detail and review", async () => {
+  const app = page();
+  const exact = "123456789123456789.000000000000019";
+  const timeRange = {kind: "custom", start: "2026-11-02T08:00", end: "2026-11-02T09:00", follow_now: false};
+  app.evaluate('state.tab = "details"; $("project-select").value = "p1";');
+  const refresh = app.evaluate(`applyTimeRange(${JSON.stringify(timeRange)})`);
+  const request = app.pendingRequests().find((item) => item.url === "/api/analysis");
+  assert.deepEqual(JSON.parse(request.options.body), {classification_revision: 0, project_id: "p1", time_range: timeRange});
+  app.replyTo("/api/analysis", true, {analysis_id: "verified", project_name: "项目",
+    start_date: "2026-11-02", end_date: "2026-11-02",
+    time_range: {start_at: "2026-11-02T08:00:00+08:00", end_before: "2026-11-02T09:01:00+08:00", precision: "minute"},
+    summary: {total_cost_usd: exact, record_count: 1, total_tokens: 16, fresh_input_tokens: 3,
+      output_tokens: 7, cache_read_tokens: 6, cache_creation_tokens: 0},
+    pending_count: 1, summary_complete: false,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  app.replyTo("/api/analysis/verified/trend", true, {grain: "day", points: []});
+  app.replyTo("/api/analysis/verified/details?kind=detail&size=50", true, {total: 2, rows: [
+    {record_key: "pending", model: "example", usage_state: "pending", total_cost_usd: "0"},
+    {record_key: "verified", model: "example", usage_state: "available", total_cost_usd: exact},
+  ]});
+  await refresh;
+  assert.equal(app.evaluate('$("metric-cost").textContent'), exact);
+  assert.equal(app.evaluate('$("metric-count").textContent'), "1");
+  assert.equal(app.evaluate('$("metric-tokens").textContent'), "16");
+  assert.equal(app.evaluate('$("token-read").textContent'), "6");
+  assert.match(app.evaluate('$("preview-caption").textContent'), /08:00 至 2026-11-02 09:00（北京时间）/);
+  assert.equal(app.evaluate('$("reconciliation-note").hidden'), false);
+  assert.match(app.evaluate('$("reconciliation-note").children[0].textContent'), /1 条用量待核对，暂未计入汇总/);
+  assert.equal(app.evaluate('$("preview-table").querySelectorAll(".pending").length'), 1);
+  app.evaluate('$("reconciliation-note").children[1].emit("click")');
+  assert.equal(app.evaluate('$("reconciliation-dialog").open'), true);
+  replyReconciliationPage(app, reconciliationPage());
+  await new Promise((resolve) => setImmediate(resolve));
 });
 
 test("late trends cannot replace current exact bars or invalidate their analysis", async () => {
@@ -674,7 +725,7 @@ test("late trends cannot replace current exact bars or invalidate their analysis
     ]});
     await latest;
     if (obsolete === "success") app.replyTo("/api/analysis/old/trend", true, {grain: "month", points: []});
-    else if (obsolete === "expired") app.replyTo("/api/analysis/old/trend", false, {code: "availability_changed"});
+    else if (obsolete === "expired") app.replyTo("/api/analysis/old/trend", false, {code: "analysis_expired"});
     else app.disconnectTo("/api/analysis/old/trend");
     await prior;
     assertNewPreview(app);
@@ -688,37 +739,24 @@ test("late trends cannot replace current exact bars or invalidate their analysis
   }
 });
 
-test("a disconnected trend can retry locally and current expiry invalidates an open claim", async () => {
+test("a disconnected trend can retry locally and expiry clears the current analysis", async () => {
   const app = page();
-  app.evaluate(`state.analysis = {analysis_id: "old", project_name: "项目", availability_mode: "available",
-    start_date: "2026-11-01", end_date: "2026-11-14", summary: {record_count: 2, total_cost_usd: "123.45001"}};
-    $("claim-purpose").value = "项目开发"; openClaimDialog();`);
-  assert.equal(app.evaluate('$("create-batch").disabled'), false);
   const failed = app.evaluate("loadTrend()");
   app.disconnectTo("/api/analysis/old/trend");
   await failed;
   assert.equal(app.evaluate('$("trend-retry").hidden'), false);
-  assert.equal(app.evaluate('$("create-batch").disabled'), false);
+  assert.equal(app.evaluate("state.analysis.analysis_id"), "old");
   const retry = app.evaluate("loadTrend()");
-  app.replyTo("/api/analysis/old/trend", false, {code: "availability_changed", message: "当前用量已变化。"});
+  app.replyTo("/api/analysis/old/trend", false, {code: "analysis_expired", message: "当前用量已变化。"});
   await retry;
   assert.equal(app.evaluate("state.analysis"), null);
-  assert.equal(app.evaluate('$("create-batch").disabled'), true);
-  assert.equal(app.evaluate('$("claim-purpose").value'), "项目开发");
-  assert.equal(app.evaluate('$("claim-preview-cost").textContent'), "123.45001 USD");
-  assert.equal(app.evaluate('$("claim-refresh-preview").hidden'), false);
-  app.evaluate(`state.analysis = {analysis_id: "fresh", project_name: "项目", availability_mode: "available",
-    start_date: "2026-11-02", end_date: "2026-11-14", summary: {record_count: 1, total_cost_usd: "7.99"}}; syncActions();`);
-  assert.equal(app.evaluate('$("create-batch").disabled'), true);
-  await app.evaluate("refreshClaimPreview()");
-  assert.equal(app.evaluate('$("create-batch").disabled'), false);
-  assert.equal(app.evaluate('$("claim-preview-cost").textContent'), "7.99 USD");
-  assert.equal(app.evaluate('$("claim-purpose").value'), "项目开发");
+  assert.equal(app.evaluate('$("analyze").hidden'), false);
+  assert.equal(app.evaluate('$("trend-retry").hidden'), true);
 });
 
-test("daily scope belongs to its page requests and leaves the claim scope intact", async () => {
+test("daily drill-down narrows the table without changing the whole-range summary", async () => {
   const app = page();
-  app.evaluate(`state.analysis = {analysis_id: "old", project_name: "项目", availability_mode: "available",
+  app.evaluate(`state.analysis = {analysis_id: "old", project_name: "项目",
     start_date: "2026-11-01", end_date: "2026-11-14", summary: {record_count: 2, total_cost_usd: "200"}};`);
   const first = app.evaluate('selectPreviewTab("daily", "2026-11-01")');
   const second = app.evaluate('selectPreviewTab("daily", "2026-11-02")');
@@ -731,10 +769,8 @@ test("daily scope belongs to its page requests and leaves the claim scope intact
   assert.equal(app.evaluate('$("daily-selection-label").textContent'), "仅看 2026-11-02");
   assert.equal(app.evaluate("state.rows[0]?.date"), "2026-11-02");
   assert.equal(app.evaluate("state.nextCursor"), "day2-page2");
-  app.evaluate("openClaimDialog()");
-  assert.equal(app.evaluate('$("claim-preview-range").textContent'), "2026-11-01 至 2026-11-14（北京时间）");
-  assert.equal(app.evaluate('$("claim-preview-cost").textContent'), "200 USD");
-  app.evaluate('$("claim-dialog").close()');
+  assert.equal(app.evaluate("rangeDescription(state.analysis)"), "2026-11-01 至 2026-11-14");
+  assert.equal(app.evaluate("state.analysis.summary.total_cost_usd"), "200");
   const models = app.evaluate('selectPreviewTab("models")');
   app.replyTo("/api/analysis/old/details?kind=models&size=50", true, {rows: [], total: 0});
   await models;
@@ -758,91 +794,6 @@ test("daily, model and individual views use detail-only records", async () => {
   })()`));
   assert.deepEqual(headers.slice(0, 4), ["日期", "项目", "模型", "明细数"]);
   assert.deepEqual(values.slice(0, 4), ["2026-11-02", "项目甲", "model-a", "9"]);
-});
-
-test("zero claim amount needs an explanation and a lost save reply retries the same request", async () => {
-  const app = page();
-  app.evaluate(`state.analysis = {analysis_id: "claim-scope", project_name: "项目", availability_mode: "available",
-    start_date: "2026-11-01", end_date: "2026-11-14", summary: {record_count: 1, total_cost_usd: "1"}};
-    openClaimDialog(); $("claim-amount").value = "0"; $("claim-currency").value = "CNY"; $("claim-form").emit("submit");`);
-  assert.equal(app.pendingUrls().includes("/api/batches/preview"), false);
-  assert.equal(app.evaluate('$("claim-note").getAttribute("aria-invalid")'), "true");
-  assert.equal(app.evaluate('$("claim-note").focused'), true);
-  app.evaluate('$("claim-note").value = "公司已承担"; $("claim-form").emit("submit");');
-  const preview = JSON.parse(app.pendingRequests().find((item) => item.url === "/api/batches/preview").options.body);
-  assert.equal(preview.analysis_id, "claim-scope");
-  assert.equal(preview.claim.amount, "0");
-  app.replyTo("/api/batches/preview", true, {blocking: false});
-  await new Promise((resolve) => setImmediate(resolve));
-  const first = app.pendingRequests().find((item) => item.url === "/api/batches").options.body;
-  app.disconnectTo("/api/batches");
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(app.evaluate('$("claim-dialog").open'), true);
-  app.evaluate('$("claim-form").emit("submit")');
-  assert.equal(app.pendingUrls().includes("/api/batches/preview"), false);
-  assert.equal(app.pendingRequests().find((item) => item.url === "/api/batches").options.body, first);
-  app.replyTo("/api/batches", false, {code: "usage_claimed", message: "用量已被占用"});
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(app.evaluate('$("create-batch").disabled'), true);
-  assert.equal(app.evaluate('$("claim-amount").value'), "0");
-});
-
-test("batch rows show precise saved ranges and retain legacy date precision", () => {
-  const app = page();
-  app.evaluate(`state.batches = [
-    {id: "precise", number: "AHA-000001", project_name: "项目", active_version: 1,
-      total_cost_usd: "0", claim: {amount: null}, status: "draft",
-      start_date: "2026-10-26", end_date: "2026-10-26",
-      time_range: {start_at: "2026-10-26T08:00:00+08:00",
-        end_before: "2026-10-26T09:01:00+08:00", precision: "minute"}},
-    {id: "legacy", number: "AHA-000002", project_name: "旧项目", active_version: 1,
-      total_cost_usd: "0", claim: {amount: null}, status: "draft",
-      start_date: "2024-02-28", end_date: "2024-02-29"}
-  ]; renderBatches();`);
-  const text = app.evaluate(`(function text(item) {
-    return (item.textContent || "") + item.children.map(text).join(" ");
-  })($("batch-list"))`);
-  assert.match(text, /2026-10-26 08:00 至 2026-10-26 09:00（北京时间）/);
-  assert.match(text, /2024-02-28 至 2024-02-29（北京时间）/);
-  assert.doesNotMatch(text, /2024-02-28 00:00/);
-});
-
-test("an empty minute-range revision preview describes its scope and blocks saving", () => {
-  const app = page();
-  app.evaluate(`const emptyPreview = {
-    project_name: "项目", start_date: "2026-10-26", end_date: "2026-10-26",
-    time_range: {start_at: "2026-10-26T08:00:00+08:00",
-      end_before: "2026-10-26T09:01:00+08:00", precision: "minute"},
-    summary: {record_count: 0, total_cost_usd: "0"}
-  }; state.revision = {analysis: emptyPreview}; $("revision-basis").value = "current";
-  renderRevisionPreview(emptyPreview); syncActions();`);
-  const text = app.evaluate(`(function text(item) {
-    return (item.textContent || "") + item.children.map(text).join(" ");
-  })($("revision-preview"))`);
-  assert.match(text, /当前范围没有可用记录/);
-  assert.match(text, /08:00 至 2026-10-26 09:00/);
-  assert.doesNotMatch(text, /参考成本 0 USD/);
-  assert.equal(app.evaluate('$("save-revision").disabled'), true);
-});
-
-test("archived revisions show saved costs and material actions without an edit action", () => {
-  const app = page();
-  app.evaluate(`state.batch = {id: "archived", number: "AHA-000001", revisions: [{
-    version: 1, is_effective: true, status: "submitted", created_at: "2024-01-30T00:00:00Z",
-    can_edit: false, can_reimburse: true,
-    claim: {amount: null, purpose: "归档用途"},
-    analysis: {project_name: "旧项目", start_date: "2024-01-29", end_date: "2024-01-29",
-      summary: {total_cost_usd: "1.25", rollup_count: 1},
-      summary_complete: false,
-      time_coverage: {complete: false, omitted_rollup_count: 1, omitted_days: ["2024-01-29"]}}
-  }]}; renderBatchDetail();`);
-  const text = app.evaluate(`(function text(item) {
-    return (item.textContent || "") + item.children.map(text).join(" ");
-  })($("batch-detail"))`);
-  assert.match(text, /参考成本 1\.25 USD/);
-  assert.match(text, /归档用途/);
-  assert.match(text, /下载材料.*标记已报销/);
-  assert.doesNotMatch(text, /修改报销记录|历史日汇总|统计不完整/);
 });
 
 test("empty current filters explain retained history without changing the chosen range", () => {
@@ -980,7 +931,7 @@ const wslReading = {
 test("a resolved startup job shows Windows results and WSL failure separately without posting another startup", async () => {
   const app = page();
   app.evaluate(`refreshProjects = async () => {}; refreshReconciliations = async () => {};
-    refreshBatches = async () => {}; analyze = async () => {};`);
+    analyze = async () => {};`);
   const sources = [windowsSynced, {...wslReading, status: "unavailable", message: "WSL 暂时无法读取。"}];
   app.statusReply({csrf_token: "token", today: "2026-11-24", version: "test",
     ledger: {counts: {detail_count: 4}, coverage: {}}, sources,
@@ -1024,16 +975,15 @@ test("a complete Windows and WSL retry clears both saved source coverage warning
   assert.doesNotMatch(text, /部分覆盖|累计用量无法核实|单条日志过长/);
 });
 
-test("one committed source expires old saving even while the second source is running or cancelled", async () => {
+test("one committed source expires the analysis while the second source is running or cancelled", async () => {
   const app = page();
-  app.evaluate(`state.busy = true; state.pendingBatch = {signature: "old"};
+  app.evaluate(`state.busy = true;
     refreshLedger = async () => {}; refreshProjects = async () => {}; refreshReconciliations = async () => {};`);
   const operation = app.evaluate("loadSource()");
   assert.deepEqual(JSON.parse(app.pendingRequests()[0].options.body), {trigger: "manual"});
   app.replyTo("/api/sync", true, {id: "dual", status: "running", sources: [windowsSynced, wslReading]});
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(app.evaluate("state.analysis"), null);
-  assert.equal(app.evaluate("state.pendingBatch"), null);
   assert.equal(app.evaluate('$("cancel-sync").disabled'), false);
   const cancel = app.evaluate("cancelSync()");
   assert.deepEqual(JSON.parse(app.pendingRequests()[0].options.body), {});
@@ -1052,7 +1002,7 @@ test("one committed source expires old saving even while the second source is ru
 
 test("a single job reads consecutive batches and expires previews only as receipts advance", async () => {
   const app = page();
-  app.evaluate(`state.busy = true; state.ledger.data_revision = 20; state.pendingBatch = {signature: "old"};
+  app.evaluate(`state.busy = true; state.ledger.data_revision = 20;
     refreshLedger = async () => {}; refreshProjects = async () => {}; refreshReconciliations = async () => {};`);
   const mib = 1024 ** 2;
   const windows = {...windowsSynced, status: "no_change", result: {data_revision: 20, new_count: 0}};
@@ -1085,7 +1035,6 @@ test("a single job reads consecutive batches and expires previews only as receip
   assert.equal(text("sync-progress-batch"), "第 2 批");
   assert.equal(text("sync-progress-rows"), "已入账 740 条");
   assert.equal(app.evaluate("state.analysis"), null);
-  assert.equal(app.evaluate("state.pendingBatch"), null);
 
   app.evaluate('state.analysis = {analysis_id: "during"}; state.syncPreviewPending = false;');
   await advance("running", wsl("committing", 2, 321, 256, 740, 21));
@@ -1161,19 +1110,16 @@ function assertConfirmationReasonDefault(app, field) {
   assert.equal(app.evaluate(`${field}.placeholder`), "已人工确认");
 }
 
-test("reconciliation immediately expires saving and automatically previews the same filters", async () => {
+test("reconciliation expires the old preview and automatically repeats the same filters", async () => {
   const app = page();
   await openReconciliationPage(app);
   app.evaluate(`$("project-select").value = "original-project";
     timeRange.setIntent({kind: "preset", preset: "last_7d", follow_now: true});
-    state.pendingBatch = {signature: "old"};
     refreshLedger = async () => {}; refreshProjects = async () => {};
     refreshReconciliations = async () => {};
     analyze = async () => { state.repreview = {project: $("project-select").value, intent: timeRange.getIntent()}; };`);
   const operation = commitSingleReconciliation(app);
   assert.equal(app.evaluate("state.analysis"), null);
-  assert.equal(app.evaluate("state.pendingBatch"), null);
-  assert.equal(app.evaluate('$("create-batch").disabled'), true);
   app.reply(true, {state: "resolved"});
   await new Promise((resolve) => setImmediate(resolve));
   replyReconciliationPage(app, reconciliationPage());
@@ -1182,11 +1128,10 @@ test("reconciliation immediately expires saving and automatically previews the s
   assert.equal(app.evaluate("state.repreview.intent.preset"), "last_7d");
 });
 
-test("a reconciliation refresh failure leaves the old save identity expired", async () => {
+test("a reconciliation refresh failure leaves the old preview expired", async () => {
   const app = page();
   await openReconciliationPage(app);
-  app.evaluate(`state.pendingBatch = {signature: "old"};
-    refreshProjects = async () => {}; refreshReconciliations = async () => {};`);
+  app.evaluate(`    refreshProjects = async () => {}; refreshReconciliations = async () => {};`);
   const operation = commitSingleReconciliation(app);
   app.reply(true, {state: "resolved"});
   await new Promise((resolve) => setImmediate(resolve));
@@ -1194,8 +1139,6 @@ test("a reconciliation refresh failure leaves the old save identity expired", as
   app.disconnectTo(app.pendingUrls().find((url) => url.startsWith("/api/reconciliations/page?")));
   await operation;
   assert.equal(app.evaluate("state.analysis"), null);
-  assert.equal(app.evaluate("state.pendingBatch"), null);
-  assert.equal(app.evaluate('$("create-batch").disabled'), true);
   assert.equal(app.evaluate('$("reconciliation-saved").textContent'), "核对结果已保存。");
   assert.match(app.evaluate('$("reconciliation-error").textContent'), /连接中断/);
   assert.match(app.evaluate('$("filter-status").textContent'), /核对结果已保存/);
@@ -1263,15 +1206,15 @@ test("reconciliation preview reports candidate adoption and exact cost effects f
   await openReconciliationPage(app, reconciliationPage(cases));
   app.evaluate('$("reconciliation-select-all").emit("click")');
   const selections = [
-    [{}, "将确认 3 项，均沿用已入账的历史用量和参考成本。"],
+    [{}, "将确认 3 项，均沿用已入账的历史用量和参考费用。"],
     [{
       candidate_count: 2,
       current_cost_usd: "9007199254740993.000000000000000017",
       candidate_cost_usd: "9007199254740993.000000000000000019",
-    }, "将确认 3 项。2 项采用 Codex 原生候选的发生时间、用量和参考成本，参考成本合计由 9007199254740993.000000000000000017 USD 调整为 9007199254740993.000000000000000019 USD。1 项沿用已入账的历史用量和参考成本。"],
+    }, "将确认 3 项。2 项采用 Codex 原生候选的发生时间、用量和参考费用，参考费用合计由 9007199254740993.000000000000000017 USD 调整为 9007199254740993.000000000000000019 USD。1 项沿用已入账的历史用量和参考费用。"],
     [{
       candidate_count: 3, current_cost_usd: "12.500", candidate_cost_usd: "0",
-    }, "将确认 3 项。3 项采用 Codex 原生候选的发生时间、用量和参考成本，参考成本合计由 12.5 USD 调整为 0 USD。"],
+    }, "将确认 3 项。3 项采用 Codex 原生候选的发生时间、用量和参考费用，参考费用合计由 12.5 USD 调整为 0 USD。"],
   ];
   for (const [extra, summary] of selections) {
     const operation = app.evaluate("previewReconciliationBatch(state.reconciliationView)");
@@ -1463,7 +1406,7 @@ function directoryPreview(overrides = {}) {
   return {
     preview_id: "directory-preview-1",
     project: {id: "saved-project", name: "合成新项目", description: "", directories: ["/work/a"], directory_managed: true},
-    summary: {detail_count: 80, session_count: 2, total_cost_usd: "0.000000000000000000000000123", changed_count: 79, already_assigned_count: 1, claimed_count: 2, pending_count: 1, recovered_sessions: 0},
+    summary: {detail_count: 80, session_count: 2, total_cost_usd: "0.000000000000000000000000123", changed_count: 79, already_assigned_count: 1, pending_count: 1, recovered_sessions: 0},
     directories: [{path: "/work/a", detail_count: 80, session_count: 2, total_cost_usd: "0.000000000000000000000000123"}],
     changes: [{from_project_id: "old-project", from_project_name: "旧项目", to_project_id: "saved-project", to_project_name: "合成新项目", detail_count: 79, total_cost_usd: "0.000000000000000000000000123"}],
     transfers: [{path: "/work/a", from_project_id: "old-project", from_project_name: "旧项目"}], warnings: [],
@@ -1505,8 +1448,7 @@ test("directory creation retains its saved identity and refresh failures retry o
     const app = page(); prepareDirectoryEditor(app); stubProjectRefreshes(app);
     const preview = app.evaluate("saveProject()");
     app.replyTo("/api/projects/preview", true, directoryPreview()); await preview;
-    app.evaluate(`state.pendingBatch = {signature: "old"};
-      state.associationPreview = {result: {preview_id: "old"}, request: {}};
+    app.evaluate(`      state.associationPreview = {result: {preview_id: "old"}, request: {}};
       ${failedRefresh === "projects" ? 'refreshProjects' : failedRefresh === "ledger" ? 'refreshLedger' : 'refreshAssociations'} = async () => { throw new Error("刷新断线"); };`);
     const saved = app.evaluate("applyProjectBinding()");
     app.replyTo("/api/projects/apply", true, {applied: true, project: directoryPreview().project});
@@ -1514,7 +1456,6 @@ test("directory creation retains its saved identity and refresh failures retry o
     assert.equal(app.evaluate('$("edit-project-id").value'), "saved-project");
     assert.equal(app.evaluate("state.projectEditor.applied"), true);
     assert.equal(app.evaluate("state.analysis"), null);
-    assert.equal(app.evaluate("state.pendingBatch"), null);
     assert.equal(app.evaluate("state.associationPreview"), null);
     assert.equal(app.evaluate('$("apply-project-binding").textContent'), "刷新已保存结果");
     assert.equal(app.evaluate('$("back-project-editor").disabled'), true);
@@ -1531,7 +1472,7 @@ test("directory preview ignores stale success, 409 and disconnect after closing 
     const preview = app.evaluate("saveProject()");
     app.evaluate(`$("project-dialog").close(); openProject();
       $("edit-project-name").value = "较新项目";
-      state.analysis = {analysis_id: "newer"}; state.pendingBatch = {signature: "newer"};`);
+      state.analysis = {analysis_id: "newer"};`);
     if (outcome === "disconnect") app.disconnectTo("/api/projects/preview");
     else app.replyTo("/api/projects/preview", outcome === "success", outcome === "success" ? directoryPreview()
       : {code: "classification_changed", message: "旧预览已过期"});
@@ -1539,7 +1480,6 @@ test("directory preview ignores stale success, 409 and disconnect after closing 
     assert.equal(app.evaluate("state.projectEditor.preview"), null);
     assert.equal(app.evaluate('$("edit-project-name").value'), "较新项目");
     assert.equal(app.evaluate("state.analysis.analysis_id"), "newer");
-    assert.equal(app.evaluate("state.pendingBatch.signature"), "newer");
   }
 });
 
@@ -1600,12 +1540,11 @@ test("an older directory apply cannot alter a new editor or invalidate its newer
   app.replyTo("/api/projects/preview", true, directoryPreview()); await preview;
   const apply = app.evaluate("applyProjectBinding()");
   app.evaluate(`$("project-dialog").close(); openProject();
-    $("edit-project-name").value = "另一个项目"; state.analysis = {analysis_id: "newer"}; state.pendingBatch = {signature: "newer"};`);
+    $("edit-project-name").value = "另一个项目"; state.analysis = {analysis_id: "newer"};`);
   app.replyTo("/api/projects/apply", true, {applied: true, project: directoryPreview().project}); await apply;
   assert.equal(app.evaluate('$("edit-project-id").value'), "");
   assert.equal(app.evaluate('$("edit-project-name").value'), "另一个项目");
   assert.equal(app.evaluate("state.analysis.analysis_id"), "newer");
-  assert.equal(app.evaluate("state.pendingBatch.signature"), "newer");
   assert.equal(app.pendingUrls().length, 0);
 });
 
@@ -1635,7 +1574,7 @@ test("post-save association refreshes belong to the directory editor that reques
     assert.ok(recordsUrl);
     app.evaluate(`$("project-dialog").close(); openProject();
       $("edit-project-name").value = "较新项目";
-      state.analysis = {analysis_id: "newer"}; state.pendingBatch = {signature: "newer"};
+      state.analysis = {analysis_id: "newer"};
       state.associations = {newer: true}; state.associationRows = [{record_key: "newer"}];`);
     if (outcome === "disconnect") app.disconnectTo("/api/project-associations");
     else app.replyTo("/api/project-associations", outcome === "success", outcome === "success"
@@ -1645,7 +1584,6 @@ test("post-save association refreshes belong to the directory editor that reques
     assert.equal(app.evaluate("state.associations.newer"), true);
     assert.equal(app.evaluate("state.associationRows[0].record_key"), "newer");
     assert.equal(app.evaluate("state.analysis.analysis_id"), "newer");
-    assert.equal(app.evaluate("state.pendingBatch.signature"), "newer");
     assert.equal(app.evaluate('$("edit-project-name").value'), "较新项目");
   }
 });
@@ -1859,7 +1797,7 @@ test("closing or replacing an association preview rejects stale success, 409 and
     assert.equal(app.evaluate('$("association-dialog").open'), true);
     app.evaluate(`$("association-dialog").close();
       state.associationPreview = {result: {preview_id: "newer", summary: {changed_count: 1}}, request: {}};
-      state.analysis = {analysis_id: "newer-analysis"}; state.pendingBatch = {signature: "newer-save"};`);
+      state.analysis = {analysis_id: "newer-analysis"};`);
     if (outcome === "disconnect") app.disconnectTo("/api/project-associations/preview");
     else app.replyTo("/api/project-associations/preview", outcome === "success", outcome === "success"
       ? {preview_id: "older", summary: {changed_count: 3}}
@@ -1867,7 +1805,6 @@ test("closing or replacing an association preview rejects stale success, 409 and
     await operation;
     assert.equal(app.evaluate("state.associationPreview.result.preview_id"), "newer");
     assert.equal(app.evaluate("state.analysis.analysis_id"), "newer-analysis");
-    assert.equal(app.evaluate("state.pendingBatch.signature"), "newer-save");
   }
 });
 
@@ -1912,11 +1849,10 @@ test("association record requests ignore stale data and failures after filters c
   }
 });
 
-test("association apply expires saving immediately and retries the same request idempotently", async () => {
+test("association apply expires analysis immediately and retries the same request idempotently", async () => {
   const app = page();
   app.evaluate(`state.associationPreview = {result: {preview_id: "preview-1", summary: {changed_count: 3}}, request: {action: "assign"}, applied: false};
     $("association-reason").value = "项目开发支出"; $("project-select").value = "original-project";
-    state.pendingBatch = {signature: "old"};
     timeRange.setIntent({kind: "preset", preset: "last_7d", follow_now: true});
     refreshLedger = async () => {}; refreshProjects = async () => {};
     refreshAssociationOverview = async () => {}; refreshAssociationRecords = async () => {};
@@ -1924,8 +1860,6 @@ test("association apply expires saving immediately and retries the same request 
   const first = app.evaluate("applyAssociations()");
   const initial = JSON.parse(app.pendingRequests()[0].options.body);
   assert.equal(app.evaluate("state.analysis"), null);
-  assert.equal(app.evaluate("state.pendingBatch"), null);
-  assert.equal(app.evaluate('$("create-batch").disabled'), true);
   app.disconnectTo("/api/project-associations/apply");
   await assert.rejects(first, /连接中断/);
   const retry = app.evaluate("applyAssociations()");
@@ -1959,33 +1893,6 @@ test("a saved association with a refresh failure retries only the refresh", asyn
   assert.equal(app.evaluate("state.associationPreview"), null);
 });
 
-test("withdraw and void require an editable explanation and retry the same submitted draft", async () => {
-  const app = page();
-  app.evaluate(`const batch = {id: "batch-1", generation: 3, number: "001", project_name: "甲"};
-    refreshBatches = async () => {}; analyze = async () => {}; openLifecycle("withdraw", batch);`);
-  assertConfirmationReasonDefault(app, '$("lifecycle-reason")');
-  app.evaluate('$("lifecycle-reason").value = ""');
-  await assert.rejects(app.evaluate("saveLifecycle()"), /请填写操作原因/);
-  assert.deepEqual(app.pendingUrls(), []);
-  app.evaluate('$("lifecycle-reason").value = "撤回更正时间"');
-  const pending = app.evaluate("saveLifecycle()");
-  const original = JSON.parse(app.pendingRequests()[0].options.body);
-  assert.equal(original.reason, "撤回更正时间");
-  app.disconnectTo("/api/batches/batch-1/withdraw");
-  await assert.rejects(pending, /连接中断/);
-  assert.equal(app.evaluate('$("lifecycle-reason").value'), "撤回更正时间");
-  const retry = app.evaluate("saveLifecycle()");
-  assert.deepEqual(JSON.parse(app.pendingRequests()[0].options.body), original);
-  app.replyTo("/api/batches/batch-1/withdraw", true, {});
-  await retry;
-  app.evaluate('openLifecycle("void", batch)');
-  assertConfirmationReasonDefault(app, '$("lifecycle-reason")');
-  const submitted = app.evaluate("saveLifecycle()");
-  assert.equal(JSON.parse(app.pendingRequests()[0].options.body).reason, "已人工确认");
-  app.replyTo("/api/batches/batch-1/void", true, {});
-  await submitted;
-});
-
 test("an expired association preview cannot be resubmitted without a new preview", async () => {
   const app = page();
   app.evaluate(`state.associationPreview = {result: {preview_id: "preview-1", summary: {changed_count: 1}}, request: {}, applied: false};
@@ -2003,17 +1910,16 @@ test("an old apply response cannot clear a newer preview after its dialog closes
   app.evaluate(`state.associationPreview = {result: {preview_id: "preview-1", summary: {changed_count: 1}}, request: {}, applied: false};
     $("association-reason").value = "已确认"; $("association-dialog").showModal();`);
   const operation = app.evaluate("applyAssociations()");
-  app.evaluate(`$("association-dialog").close(); state.analysis = {analysis_id: "newer"}; state.pendingBatch = {signature: "newer"};`);
+  app.evaluate(`$("association-dialog").close(); state.analysis = {analysis_id: "newer"};`);
   app.replyTo("/api/project-associations/apply", true, {applied: true});
   await operation;
   assert.equal(app.evaluate("state.analysis.analysis_id"), "newer");
-  assert.equal(app.evaluate("state.pendingBatch.signature"), "newer");
   assert.equal(app.pendingUrls().includes("/api/project-associations"), false);
 });
 
-test("unassigned details show their exact cost without blocking known project saving", () => {
+test("unassigned details show their exact cost while preserving the selected project's analysis", () => {
   const app = page();
-  app.evaluate(`state.analysis = {analysis_id: "known-project", availability_mode: "available", summary: {record_count: 1}};
+  app.evaluate(`state.analysis = {analysis_id: "known-project", summary: {record_count: 1}};
     renderAssignmentCoverage({assignment_coverage: {status: "incomplete", unassigned_detail_count: 2,
       unassigned_record_count: 2, unassigned_cost_usd: "0.000000000000000000000000123"}});
     syncActions();`);
@@ -2021,9 +1927,8 @@ test("unassigned details show their exact cost without blocking known project sa
   const text = app.evaluate('$("assignment-coverage-description").textContent');
   assert.match(text, /2 条明细待归属/);
   assert.match(text, /0\.000000000000000000000000123 USD/);
-  assert.equal(app.evaluate('$("open-claim").disabled'), false);
-  app.evaluate("openClaimDialog()");
-  assert.equal(app.evaluate('$("create-batch").disabled'), false);
+  assert.equal(app.evaluate("state.analysis.analysis_id"), "known-project");
+  assert.equal(app.evaluate('$("view-details").disabled'), false);
   app.evaluate("renderAssignmentCoverage({assignment_coverage: null})");
   assert.equal(app.evaluate('$("assignment-coverage-note").hidden'), true);
 });

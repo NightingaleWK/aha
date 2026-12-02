@@ -20,7 +20,6 @@
       <button type="button" class="nav-item active" data-page="usage" aria-label="用量与费用" aria-current="page"><span class="nav-icon" data-icon="trend" aria-hidden="true"></span><span class="nav-text">用量与费用</span><span class="nav-short" aria-hidden="true">用量</span></button>
       <button type="button" class="nav-item" data-page="quota" aria-label="周期统计"><span class="nav-icon" data-icon="cycle" aria-hidden="true"></span><span class="nav-text">周期统计</span><span class="nav-short" aria-hidden="true">周期</span></button>
       <button type="button" class="nav-item" data-page="projects" aria-label="项目管理"><span class="nav-icon" data-icon="folder" aria-hidden="true"></span><span class="nav-text">项目管理</span><span class="nav-short" aria-hidden="true">项目</span><span id="project-nav-count" class="nav-count">0</span></button>
-      <button type="button" class="nav-item" data-page="batches" aria-label="报销记录"><span class="nav-icon" data-icon="file" aria-hidden="true"></span><span class="nav-text">报销记录</span><span class="nav-short" aria-hidden="true">报销</span><span id="batch-nav-count" class="nav-count">0</span></button>
     </nav>
     <details class="ledger-settings" id="ledger-settings">
       <summary>台账设置</summary>
@@ -80,28 +79,23 @@
           <div class="filter-grid">
             <label class="field">项目<select id="project-select" data-searchable="true"><option value="all">全部项目（含未归属）</option><option value="unassigned">未归属</option></select></label>
             <div class="field"><span id="time-range-label">时间范围 <small>北京时间</small></span><div id="time-range-control" class="time-range-control" aria-labelledby="time-range-label"></div></div>
-            <label class="field availability-field">用量范围<select id="availability-mode" data-control="segmented"><option value="available">可用用量</option><option value="all">全部用量</option></select></label>
           </div>
           <div class="filter-footer"><span id="filter-status" role="status">正在读取本地资料</span><button id="analyze" class="button small" type="button" disabled>更新预览</button></div>
         </section>
         <section id="empty-range-note" class="history-note" role="status" hidden><p id="empty-range-description"></p><button id="view-all-history" class="button small">查看全部历史</button></section>
         <div class="workbench-overview">
           <section class="usage-summary" aria-label="用量汇总">
-            <div class="summary-cost"><div class="metric-label"><span id="metric-cost-label">可用参考成本</span><span class="currency-label">USD</span></div><strong id="metric-cost">—</strong></div>
+            <div class="summary-cost"><div class="metric-label"><span>参考费用</span><span class="currency-label">USD</span></div><strong id="metric-cost">—</strong></div>
             <dl class="summary-metrics">
-              <div><dt id="metric-count-label">用量记录</dt><dd id="metric-count">—</dd></div>
-              <div><dt id="metric-token-label">Token</dt><dd id="metric-tokens">—</dd></div>
+              <div><dt>请求数</dt><dd id="metric-count">—</dd></div>
+              <div><dt>总 Token</dt><dd id="metric-tokens">—</dd></div>
             </dl>
-            <div class="summary-actions">
-              <button id="open-claim" class="button primary claim-open" type="button" aria-haspopup="dialog" aria-describedby="claim-lock" disabled><span class="nav-icon" data-icon="file" aria-hidden="true"></span>生成报销材料<span class="button-chevron" aria-hidden="true"></span></button>
-              <p id="claim-lock" class="field-help" hidden></p>
-              <details id="availability-panel" class="availability-panel" hidden>
-                <summary id="availability-title">用量说明</summary>
-                <p id="availability-summary" class="availability-summary"></p>
-                <div id="availability-groups" class="availability-groups"></div>
-                <button id="refresh-availability" type="button" class="text-button">更新预览</button>
-              </details>
-            </div>
+            <dl id="token-strip" class="token-strip" aria-label="Token 分布" hidden>
+              <div><dt>输入</dt><dd id="token-input">—</dd></div>
+              <div><dt>输出</dt><dd id="token-output">—</dd></div>
+              <div><dt>缓存读取</dt><dd id="token-read">—</dd></div>
+              <div><dt>缓存写入</dt><dd id="token-write">—</dd></div>
+            </dl>
           </section>
           <section id="usage-trend" class="panel trend-panel" aria-labelledby="trend-heading">
             <header class="overview-heading"><h2 id="trend-heading">费用趋势</h2><span class="currency-label">USD</span></header>
@@ -133,7 +127,6 @@
           <div class="data-notes-content">
             <p>新用量按模型参考价计算。历史用量沿用台账金额。缺价用量仍计入 Token。</p>
             <p>待归属记录 <strong id="metric-unassigned">—</strong></p>
-            <div id="token-strip" class="token-strip" hidden><span>输入 <strong id="token-input">0</strong></span><span>输出 <strong id="token-output">0</strong></span><span>缓存读取 <strong id="token-read">0</strong></span><span>缓存写入 <strong id="token-write">0</strong></span></div>
             <div id="coverage-note" class="coverage-note" hidden></div>
             <div id="analysis-warnings" class="analysis-warnings"></div>
             <p>输入 Token 不含缓存。</p>
@@ -289,10 +282,6 @@
           </details>
         </details>
       </section>
-      <section id="page-batches" class="page" hidden>
-        <header class="page-heading"><h1 tabindex="-1">报销记录</h1><button id="refresh-batches" class="button">刷新记录</button></header>
-        <div id="batch-list" class="panel table-wrap" tabindex="0" role="region" aria-label="报销列表"></div><div id="batch-detail" class="batch-detail"></div>
-      </section>
     </main>
   </div>
   <dialog id="quota-scope-dialog" class="dialog" aria-labelledby="quota-scope-heading">
@@ -321,10 +310,10 @@
       <button id="quota-compare-more" type="button" class="button" hidden>显示更多周期</button>
     </div>
   </dialog>
-  <dialog id="quota-evidence-dialog" class="dialog claim-drawer quota-drawer" aria-labelledby="quota-evidence-heading">
+  <dialog id="quota-evidence-dialog" class="dialog quota-drawer" aria-labelledby="quota-evidence-heading">
     <form id="quota-reason-form">
       <header class="dialog-heading"><h2 id="quota-evidence-heading">重置依据</h2><button type="button" class="icon-button" data-close="quota-evidence-dialog" aria-label="关闭">×</button></header>
-      <div class="claim-drawer-body">
+      <div class="quota-drawer-body">
         <p id="quota-evidence-period" class="quota-drawer-summary"></p>
         <p id="quota-evidence-status" class="field-help" role="status"></p>
         <p id="quota-evidence-error" role="alert" class="sync-error" hidden></p>
@@ -337,38 +326,12 @@
           <p id="quota-reason-help" class="field-help">核对账号的重置记录后，可补记原因。保存后，原因会用于周期筛选。</p>
         </div>
       </div>
-      <footer id="quota-reason-actions" class="claim-drawer-footer" hidden><div class="dialog-actions"><button id="quota-reason-save" type="submit" class="button primary" disabled>保存原因</button></div></footer>
+      <footer id="quota-reason-actions" class="quota-drawer-footer" hidden><div class="dialog-actions"><button id="quota-reason-save" type="submit" class="button primary" disabled>保存原因</button></div></footer>
     </form>
   </dialog>
-  <dialog id="quota-record-dialog" class="dialog claim-drawer quota-drawer" aria-labelledby="quota-record-heading">
+  <dialog id="quota-record-dialog" class="dialog quota-drawer" aria-labelledby="quota-record-heading">
     <header class="dialog-heading"><h2 id="quota-record-heading">请求明细</h2><button type="button" class="icon-button" data-close="quota-record-dialog" aria-label="关闭">×</button></header>
-    <div id="quota-record-content" class="claim-drawer-body"></div>
-  </dialog>
-  <dialog id="claim-dialog" class="dialog claim-drawer" aria-labelledby="claim-heading">
-    <form id="claim-form" novalidate>
-      <header class="dialog-heading"><h2 id="claim-heading">生成报销材料</h2><button type="button" class="icon-button" data-close="claim-dialog" aria-label="关闭">×</button></header>
-      <div class="claim-drawer-body">
-        <section id="claim-snapshot" class="claim-snapshot" aria-label="本次采用的用量">
-          <p class="field-help">本次采用的用量</p>
-          <strong id="claim-preview-project"></strong>
-          <p id="claim-preview-range" class="field-help"></p>
-          <div class="claim-totals"><span id="claim-preview-count"></span><strong id="claim-preview-cost"></strong></div>
-        </section>
-        <p id="claim-explanation" class="claim-explanation" role="status" hidden></p>
-        <button id="claim-refresh-preview" type="button" class="button small" hidden>核对最新预览</button>
-        <label class="field">用途说明<textarea id="claim-purpose" rows="3" maxlength="4000" placeholder="如项目开发或运维排查"></textarea></label>
-        <div class="field">
-          <label for="claim-amount">申请金额（选填）</label>
-          <div class="amount-input"><input id="claim-amount" type="text" inputmode="decimal" maxlength="128" placeholder="未填写" aria-describedby="claim-amount-help"><select id="claim-currency" aria-label="申请币种"><option value="CNY">CNY</option><option value="USD">USD</option></select></div>
-        </div>
-        <label class="field">金额依据<textarea id="claim-note" rows="3" maxlength="4000" placeholder="如支付凭证或费用分摊" aria-describedby="claim-amount-help"></textarea><span id="claim-amount-help" class="field-help">填写申请金额时需要说明依据。</span></label>
-        <details class="scope-details"><summary>材料内容</summary><p>用量明细 CSV、每日汇总 CSV、可打印的费用说明和导出信息。</p></details>
-      </div>
-      <footer class="claim-drawer-footer">
-        <p class="field-help">保存草稿后，这些用量会被占用。</p>
-        <div class="dialog-actions"><button type="button" class="button" data-close="claim-dialog">取消</button><button id="create-batch" type="submit" class="button primary" disabled>保存并下载</button></div>
-      </footer>
-    </form>
+    <div id="quota-record-content" class="quota-drawer-body"></div>
   </dialog>
   <dialog id="source-dialog" class="dialog" aria-labelledby="source-dialog-title">
     <div class="dialog-heading"><h2 id="source-dialog-title">Codex 数据来源</h2><button type="button" class="icon-button" data-close="source-dialog" aria-label="关闭">×</button></div>
@@ -397,7 +360,7 @@
   </dialog>
   <dialog id="backup-dialog" class="dialog wide-dialog" aria-labelledby="backup-heading">
     <div class="dialog-heading"><h2 id="backup-heading">备份与还原</h2><button type="button" class="icon-button" data-close="backup-dialog" aria-label="关闭">×</button></div>
-    <p class="dialog-intro">备份包含台账、项目、归属、报销记录和历版材料，可用于换机或恢复。请妥善保管其中的个人资料。</p>
+    <p class="dialog-intro">备份包含台账、项目、归属和旧版归档，可用于换机或恢复。请妥善保管其中的个人资料。</p>
     <label class="field">当前资料目录<output id="backup-data-directory" class="path-output"></output></label>
     <section class="backup-section"><h3>备份当前资料</h3><div class="dialog-actions"><button id="create-full-backup" class="button primary">生成完整备份</button></div></section>
     <div class="dialog-divider"></div>
@@ -426,36 +389,13 @@
         <div id="project-binding-changes" class="table-wrap"></div>
         <div id="project-binding-transfers" class="project-binding-transfers"></div>
         <div id="project-binding-warnings" class="analysis-warnings"></div>
-        <p class="field-help">确认后，有目录依据的已有记录和新增用量都归入此项目，包括此前人工分到其他项目的记录。消费金额、报销占用和已保存材料保持不变。</p>
+        <p class="field-help">确认后，有目录依据的已有记录和新增用量都归入此项目，包括此前人工分到其他项目的记录。</p>
         <div class="dialog-actions"><button id="back-project-editor" type="button" class="button">返回修改</button><button id="apply-project-binding" type="button" class="button primary" disabled>确认保存并关联</button></div>
       </section>
     </form>
   </dialog>
   <dialog id="association-dialog" class="dialog wide-dialog">
-    <form id="association-apply-form"><div class="dialog-heading"><h2 id="association-dialog-title">确认项目归属</h2><button type="button" class="icon-button" data-close="association-dialog" aria-label="关闭归属预览">×</button></div><p id="association-preview-caption" class="dialog-intro"></p><div id="association-preview-summary" class="association-preview-summary"></div><div id="association-preview-projects" class="table-wrap"></div><div id="association-preview-warnings" class="analysis-warnings"></div><label class="field">归属依据或调整说明<textarea id="association-reason" rows="3" maxlength="4000" required></textarea></label><p class="field-help">确认后保存归属并更新项目费用。消费原金额、已有报销记录和旧版材料继续保留。</p><div class="dialog-actions"><button type="button" class="button" data-close="association-dialog">返回调整</button><button id="apply-associations" type="submit" class="button primary" disabled>确认保存归属</button></div></form>
-  </dialog>
-  <dialog id="overlap-dialog" class="dialog">
-    <div class="dialog-heading"><h2>用量已变化</h2><button class="icon-button" data-close="overlap-dialog" aria-label="关闭">×</button></div><p class="dialog-intro">部分用量已被其他报销记录占用，请更新预览。</p><div id="overlap-list" class="overlap-list"></div><div class="dialog-actions"><button class="button" data-close="overlap-dialog">返回</button><button id="confirm-batch" class="button primary">更新预览</button></div>
-  </dialog>
-  <dialog id="revision-dialog" class="dialog">
-    <form id="revision-form">
-      <div class="dialog-heading"><h2>修改报销记录</h2><button type="button" class="icon-button" data-close="revision-dialog" aria-label="关闭">×</button></div>
-      <p id="revision-caption" class="dialog-intro"></p>
-      <label class="field">用量依据<select id="revision-basis"><option value="frozen">保留当前记录的用量</option><option value="current">重新选择用量</option></select></label>
-      <div id="revision-filters" class="revision-filters" hidden>
-        <label class="field">项目<select id="revision-project" data-searchable="true"></select></label>
-        <div class="field"><span id="revision-range-label">时间范围</span><div id="revision-range-control" class="time-range-control" aria-labelledby="revision-range-label"></div></div>
-        <button id="revision-analyze" type="button" class="button">更新用量</button>
-      </div>
-      <div id="revision-preview" class="revision-preview"></div>
-      <label class="field">用途说明<textarea id="revision-purpose" rows="3" maxlength="4000"></textarea></label>
-      <div class="two-column"><label class="field">申请报销金额（选填）<input id="revision-amount" inputmode="decimal" maxlength="128"></label><label class="field">币种<select id="revision-currency"><option value="CNY">CNY</option><option value="USD">USD</option></select></label></div>
-      <label class="field">金额依据<textarea id="revision-note" rows="3" maxlength="4000"></textarea></label><p class="field-help">保存后生成新版本，旧版材料仍可下载。</p>
-      <div class="dialog-actions"><button type="button" class="button" data-close="revision-dialog">取消</button><button type="submit" id="save-revision" class="button primary">保存修改并下载</button></div>
-    </form>
-  </dialog>
-  <dialog id="lifecycle-dialog" class="dialog">
-    <form id="lifecycle-form"><div class="dialog-heading"><h2 id="lifecycle-title">作废记录</h2><button type="button" class="icon-button" data-close="lifecycle-dialog" aria-label="关闭">×</button></div><div id="lifecycle-summary" class="lifecycle-summary"></div><p id="lifecycle-description" class="dialog-intro"></p><label class="field"><span id="lifecycle-reason-label">作废原因</span><textarea id="lifecycle-reason" rows="3" maxlength="4000" required></textarea></label><div class="dialog-actions"><button type="button" class="button" data-close="lifecycle-dialog">取消</button><button id="lifecycle-submit" type="submit" class="button primary">确认作废</button></div></form>
+    <form id="association-apply-form"><div class="dialog-heading"><h2 id="association-dialog-title">确认项目归属</h2><button type="button" class="icon-button" data-close="association-dialog" aria-label="关闭归属预览">×</button></div><p id="association-preview-caption" class="dialog-intro"></p><div id="association-preview-summary" class="association-preview-summary"></div><div id="association-preview-projects" class="table-wrap"></div><div id="association-preview-warnings" class="analysis-warnings"></div><label class="field">归属依据或调整说明<textarea id="association-reason" rows="3" maxlength="4000" required></textarea></label><p class="field-help">确认后按保存的归属重新计算各项目的参考费用。</p><div class="dialog-actions"><button type="button" class="button" data-close="association-dialog">返回调整</button><button id="apply-associations" type="submit" class="button primary" disabled>确认保存归属</button></div></form>
   </dialog>
   <dialog id="reconciliation-dialog" class="dialog wide-dialog" aria-labelledby="reconciliation-title">
     <div class="dialog-heading"><h2 id="reconciliation-title">数据核对</h2><button id="reconciliation-close" type="button" class="icon-button" data-close="reconciliation-dialog" aria-label="关闭数据核对">×</button></div>

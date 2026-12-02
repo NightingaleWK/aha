@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import http.cookiejar
-import io
 import json
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -22,6 +19,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, build_opener
 
+from legacy_billing_fixtures import archive_usage
 from native_usage_fixtures import write_rollout
 from quota_usage_fixtures import (
     CARD_DUE,
@@ -130,7 +128,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(completed["status"], "completed", completed)
         return completed
 
-    def analyze(self, project_id: str = "all", *, mode: str = "available") -> dict[str, Any]:
+    def analyze(self, project_id: str = "all") -> dict[str, Any]:
         return self.json(
             "POST",
             "/api/analysis",
@@ -138,7 +136,6 @@ class HTTPTests(unittest.TestCase):
                 "start_date": "2026-09-01",
                 "end_date": "2026-10-26",
                 "project_id": project_id,
-                "availability_mode": mode,
             },
         )
 
@@ -248,10 +245,6 @@ class HTTPTests(unittest.TestCase):
         })["changed_count"], 1)
         self.assertEqual(self.json("GET", directories)["directories"][0]["path"], "/work/a")
 
-    @staticmethod
-    def claim(purpose: str = "项目开发") -> dict[str, Any]:
-        return {"purpose": purpose, "amount": "", "currency": "CNY", "amount_note": ""}
-
     def test_reconciliation_endpoints_filter_and_apply_a_fixed_cross_page_selection(self) -> None:
         self.server.app.store.sync_data(source_data([
             legacy_native_row(i, total_cost_usd="0.95") for i in range(3)
@@ -293,17 +286,6 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual((status, json.loads(body)["code"]), (409, "stale_case"))
         status, _, body = self.request("GET", root + "/page?size=1&size=2")
         self.assertEqual((status, json.loads(body)["code"]), (400, "invalid_reconciliation_filter"))
-
-    def save(self, analysis: dict[str, Any], key: str = "http-create-key-0001") -> dict[str, Any]:
-        return self.json(
-            "POST",
-            "/api/batches",
-            {
-                "analysis_id": analysis["analysis_id"],
-                "claim": self.claim(),
-                "idempotency_key": key,
-            },
-        )
 
     def test_auth_origin_csrf_static_and_payload_boundaries(self) -> None:
         for path in ("/", "/api/status", "/app.js", "/licenses"):
@@ -887,7 +869,7 @@ class HTTPTests(unittest.TestCase):
 
     def test_all_preview_tabs_use_local_cursor_pages_and_revision_binding(self) -> None:
         self.load_usage()
-        analysis = self.analyze(mode="all")
+        analysis = self.analyze()
         self.assertNotIn("details", analysis)
         self.assertNotIn("members", analysis)
         self.assertNotIn("daily", analysis)
@@ -950,91 +932,11 @@ class HTTPTests(unittest.TestCase):
         ):
             with self.subTest(url=invalid):
                 self.assertEqual(self.request("GET", invalid)[0], 400)
-        self.save(home)
+        self.load_usage(4)
         for old in (trend, daily + "&day=2026-10-26"):
             code, _, payload = self.request("GET", old)
             self.assertEqual(code, 409)
-            self.assertEqual(json.loads(payload)["code"], "availability_changed")
-
-    def test_target_preview_cannot_be_used_for_new_batch_and_frozen_revision_is_stable(
-        self,
-    ) -> None:
-        self.load_usage(3)
-        saved = self.save(self.analyze())
-        batch_id = saved.get("batch_id", saved["id"])
-        batch = self.json("GET", "/api/batches/" + batch_id)
-        preview = self.json(
-            "POST",
-            f"/api/batches/{batch_id}/analysis",
-            {
-                "start_date": "2026-09-01",
-                "end_date": "2026-10-26",
-                "base_version": 1,
-                "expected_generation": batch["generation"],
-            },
-        )
-        code, _, body = self.request(
-            "POST",
-            "/api/batches",
-            {
-                "analysis_id": preview["analysis_id"],
-                "claim": self.claim(),
-                "idempotency_key": "http-borrow-target-key",
-            },
-        )
-        self.assertEqual(code, 409, body)
-        self.assertEqual(json.loads(body)["code"], "analysis_target_mismatch")
-        old_path = f"/api/batches/{batch_id}/revisions/1/download"
-        original = self.request("GET", old_path)[2]
-        self.json("POST", "/api/projects", {"name": "后来新增项目"})
-        revised = self.json(
-            "POST",
-            f"/api/batches/{batch_id}/revisions",
-            {
-                "base_version": 1,
-                "expected_generation": batch["generation"],
-                "claim": self.claim("修改用途"),
-                "idempotency_key": "http-frozen-revision-key",
-            },
-        )
-        self.assertEqual(revised["version"], 2)
-        self.assertEqual(original, self.request("GET", old_path)[2])
-
-    def test_download_streams_original_package_and_head_has_no_body(self) -> None:
-        self.load_usage(3)
-        saved = self.save(self.analyze())
-        batch_id = saved.get("batch_id", saved["id"])
-        path = f"/api/batches/{batch_id}/revisions/{saved['version']}/download"
-        with patch.object(Path, "read_bytes", side_effect=AssertionError("whole package read")):
-            status, headers, raw = self.request("GET", path)
-        self.assertEqual(status, 200)
-        self.assertEqual(headers["Content-Type"], "application/zip")
-        self.assertIn("filename*=UTF-8''", headers["Content-Disposition"])
-        self.assertEqual(hashlib.sha256(raw).hexdigest(), saved["sha256"])
-        status, head, body = self.request("HEAD", path)
-        self.assertEqual(status, 200)
-        self.assertEqual(body, b"")
-        self.assertEqual(int(head["Content-Length"]), len(raw))
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            self.assertEqual(
-                set(archive.namelist()),
-                {"使用明细.csv", "每日汇总.csv", "费用说明.html", "导出信息.json"},
-            )
-
-    def test_persistent_idempotency_replays_after_preview_cache_is_cleared(self) -> None:
-        self.load_usage(3)
-        analysis = self.analyze()
-        payload = {
-            "analysis_id": analysis["analysis_id"],
-            "claim": self.claim(),
-            "idempotency_key": "http-persistent-replay-key",
-        }
-        first = self.json("POST", "/api/batches", payload)
-        self.server.app.invalidate()
-        replay = self.json("POST", "/api/batches", payload)
-        self.assertEqual(first["id"], replay["id"])
-        self.assertEqual(first["version"], replay["version"])
-        self.assertEqual(len(self.json("GET", "/api/batches")["batches"]), 1)
+            self.assertEqual(json.loads(payload)["code"], "analysis_expired")
 
     def test_two_instances_keep_sessions_in_one_browser_cookie_jar(self) -> None:
         other = create_server(self.root / "other-data")
@@ -1084,7 +986,7 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(json.loads(raw)["code"], "invalid_time_range")
                 self.assertEqual(len(self.server.app.analyses), before)
 
-    def test_exact_time_analysis_both_routes_save_and_old_download(self) -> None:
+    def test_exact_time_analysis_trend_and_details_share_bounds(self) -> None:
         self.load_usage(55)
         selected = {"kind": "preset", "preset": "last_24h", "follow_now": False,
                     "end_before": "2026-10-26T08:00:10+08:00"}
@@ -1097,40 +999,11 @@ class HTTPTests(unittest.TestCase):
             represented = len(page["rows"]) if kind == "detail" else sum(
                 row["record_count"] for row in page["rows"])
             self.assertEqual(represented, 10)
-        with patch("aha.time_ranges.current_time", side_effect=AssertionError("save read clock")):
-            saved = self.save(analysis, "precise-http-create")
-        batch_id = saved["id"]
-        old_url = f"/api/batches/{batch_id}/revisions/1/download"
-        original = self.request("GET", old_url)[2]
-        with zipfile.ZipFile(io.BytesIO(original)) as package:
-            manifest = json.loads(package.read("导出信息.json"))
-            self.assertEqual(manifest["manifest_version"], 5)
-            self.assertEqual(manifest["selection"]["time_range"], analysis["time_range"])
-            self.assertEqual(len(manifest["members"]), 10)
-        own = self.json("POST", f"/api/batches/{batch_id}/analysis", {
-            "time_range": selected, "base_version": 1, "expected_generation": saved["generation"],
-        })
-        self.assertEqual(own["summary"], analysis["summary"])
-        self.assertEqual(own["availability"]["excluded_summary"]["record_count"], 0)
-        code, _, raw = self.request("GET", f"/api/analysis/{own['analysis_id']}/trend")
-        self.assertEqual(code, 409)
-        self.assertEqual(json.loads(raw)["code"], "analysis_target_mismatch")
-        status_code, _, raw = self.request("POST", "/api/batches", {
-            "analysis_id": own["analysis_id"], "claim": self.claim(),
-            "idempotency_key": "cannot-reuse-target",
-        })
-        self.assertEqual(status_code, 409, raw)
-        self.assertEqual(json.loads(raw)["code"], "analysis_target_mismatch")
-        revision = self.json("POST", f"/api/batches/{batch_id}/revisions", {
-            "analysis_id": own["analysis_id"], "claim": self.claim("补充用途"),
-            "base_version": 1, "expected_generation": saved["generation"],
-            "idempotency_key": "precise-current-revision",
-        })
-        self.assertEqual(revision["version"], 2)
-        self.assertEqual(revision["time_range"], own["time_range"])
-        self.assertEqual(self.request("GET", old_url)[2], original)
+        with patch("aha.time_ranges.current_time", side_effect=AssertionError("trend read clock")):
+            trend = self.json("GET", f"/api/analysis/{analysis['analysis_id']}/trend")
+        self.assertEqual(sum(point["record_count"] for point in trend["points"]), 10)
 
-    def test_partial_day_preview_and_package_use_only_historical_detail(self) -> None:
+    def test_partial_day_preview_uses_only_historical_detail(self) -> None:
         event = int(datetime.fromisoformat("2026-10-26T08:00:00+08:00").timestamp())
         self.server.app.store.sync_data(build_source_data(
             [detail(created_at=event)], [rollup(date="2026-10-26", model="rollup-only-model")],
@@ -1143,18 +1016,47 @@ class HTTPTests(unittest.TestCase):
         self.assertTrue(analysis["summary_complete"])
         self.assertEqual(analysis["pending_count"], 0)
         self.assertEqual(analysis["summary"]["record_count"], 1)
-        self.assertEqual(analysis["availability"]["excluded_summary"]["total_cost_usd"], "0")
         self.assertNotIn("time_coverage", analysis)
-        self.assertFalse(self.json("POST", "/api/batches/preview", {
-            "analysis_id": analysis["analysis_id"], "claim": self.claim(),
-        })["blocking"])
-        saved = self.save(analysis, "http-incomplete-save")
-        package_url = f"/api/batches/{saved['id']}/revisions/1/download"
-        with zipfile.ZipFile(io.BytesIO(self.request("GET", package_url)[2])) as package:
-            manifest = json.loads(package.read("导出信息.json"))
-            self.assertEqual(manifest["summary"]["record_count"], 1)
-            self.assertTrue(manifest["summary_complete"])
-            self.assertNotIn("time_coverage", manifest)
+        self.assertNotIn("availability_mode", analysis)
+
+    def test_reimbursement_routes_leave_archived_rows_and_packages_untouched(self) -> None:
+        self.load_usage(1)
+        store = self.server.app.store
+        batch_id, (package,) = archive_usage(store, status="reimbursed")
+        before = package.read_bytes()
+        tables = ("batches", "revisions", "revision_members", "usage_claims", "batch_events")
+
+        def archive_rows():
+            with store.read_connection() as connection:
+                return {name: [tuple(row) for row in connection.execute(f"SELECT * FROM {name}")]
+                        for name in tables}
+
+        saved = archive_rows()
+        analysis = self.analyze()
+        self.assertEqual(analysis["summary"]["record_count"], 1)
+        old_query = self.json("POST", "/api/analysis", {
+            "start_date": "2026-09-01", "end_date": "2026-10-26",
+            "availability_mode": "available",
+        })
+        self.assertEqual(old_query["summary"], analysis["summary"])
+        self.assertNotIn("availability", old_query)
+        base = f"/api/batches/{batch_id}"
+        download = base + "/revisions/1/download"
+        for method, path in (
+            ("GET", "/api/batches"), ("GET", base), ("GET", download), ("HEAD", download),
+            ("POST", "/api/batches"), ("POST", "/api/batches/preview"),
+            ("POST", base + "/analysis"), ("POST", base + "/revisions"),
+            ("POST", base + "/revisions/1/status"),
+            ("POST", base + "/withdraw"), ("POST", base + "/void"),
+        ):
+            with self.subTest(method=method, path=path):
+                status, _, payload = self.request(method, path, {} if method == "POST" else None)
+                self.assertEqual(status, 404, payload)
+                if method == "HEAD":
+                    self.assertEqual(payload, b"")
+        self.assertEqual(archive_rows(), saved)
+        self.assertEqual(list(package.parent.iterdir()), [package])
+        self.assertEqual(package.read_bytes(), before)
 
 
 if __name__ == "__main__":

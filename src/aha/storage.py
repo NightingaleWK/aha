@@ -198,21 +198,16 @@ class Store:
                 return self.revisions(reader)
         values = dict(
             connection.execute(
-                "SELECT key,value FROM settings WHERE key IN ('data_revision','re"
-                "vision','claim_revision')"
+                "SELECT key,value FROM settings WHERE key IN ('data_revision','revision')"
             )
         )
         return {
             "data_revision": int(values["data_revision"]),
             "classification_revision": int(values["revision"]),
-            "claim_revision": int(values["claim_revision"]),
         }
 
     def _advance_revision(self) -> None:
         self._db.execute("UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
-
-    def claim_revision(self) -> int:
-        return self.revisions()["claim_revision"]
 
     def canonical_record_key(
         self, key: str, connection: sqlite3.Connection | None = None
@@ -483,18 +478,18 @@ class Store:
         return apply_associations(self, preview_id, reason, idempotency_key)
 
     def analyze(
-        self, start_date: str, end_date: str, project_id: str = "all", **kwargs: Any
+        self, start_date: str, end_date: str, project_id: str = "all"
     ) -> dict[str, Any]:
         from .queries import analyze
 
-        return analyze(self, start_date, end_date, project_id, **kwargs)
+        return analyze(self, start_date, end_date, project_id)
 
     def analyze_time_range(
-        self, time_range: Any, project_id: str = "all", **kwargs: Any
+        self, time_range: Any, project_id: str = "all"
     ) -> dict[str, Any]:
         from .queries import analyze_time_range
 
-        return analyze_time_range(self, time_range, project_id, **kwargs)
+        return analyze_time_range(self, time_range, project_id)
 
     def analysis_details(self, analysis: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         from .queries import analysis_details
@@ -524,12 +519,10 @@ class Store:
         self,
         analysis: dict[str, Any],
         connection: sqlite3.Connection | None = None,
-        *,
-        check_claims: bool = True,
     ) -> None:
         from .queries import validate_analysis
 
-        validate_analysis(self, analysis, connection, check_claims=check_claims)
+        validate_analysis(self, analysis, connection)
 
     def refresh_availability(
         self, connection: sqlite3.Connection, scopes: set[str] | None = None
@@ -583,67 +576,3 @@ class Store:
         return resolve_reconciliation(
             self, case_id, choice, reason, expected_generation, idempotency_key
         )
-
-    def create_batch(
-        self,
-        analysis: dict[str, Any],
-        claim: dict[str, Any],
-        idempotency_key: str,
-        batch_id: str | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        from .batches import create_batch
-
-        return create_batch(self, analysis, claim, idempotency_key, batch_id, **kwargs)
-
-    def list_batches(self) -> list[dict[str, Any]]:
-        from .batches import list_batches
-
-        return list_batches(self)
-
-    def batch_detail(self, batch_id: str) -> dict[str, Any]:
-        from .batches import batch_detail
-
-        return batch_detail(self, batch_id)
-
-    def replay_create(self, idempotency_key: str, request_signature: str) -> dict[str, Any] | None:
-        from .batches import replay_create
-
-        return replay_create(self, idempotency_key, request_signature)
-
-    def set_status(
-        self, batch_id: str, version: int, status: str, expected_generation: int | None = None
-    ) -> dict[str, Any]:
-        from .batches import set_status
-
-        return set_status(self, batch_id, version, status, expected_generation)
-
-    def withdraw_batch(
-        self, batch_id: str, expected_generation: int, reason: str, idempotency_key: str
-    ) -> dict[str, Any]:
-        from .batches import lifecycle_action
-
-        return lifecycle_action(
-            self, "withdraw", batch_id, expected_generation, reason, idempotency_key
-        )
-
-    def void_batch(
-        self, batch_id: str, expected_generation: int, reason: str, idempotency_key: str
-    ) -> dict[str, Any]:
-        from .batches import lifecycle_action
-
-        return lifecycle_action(
-            self, "void", batch_id, expected_generation, reason, idempotency_key
-        )
-
-    def download(self, batch_id: str, version: int) -> tuple[Path, str]:
-        from .batches import download
-
-        return download(self, batch_id, version)
-
-    def overlaps(
-        self, analysis: dict[str, Any], exclude_batch_id: str | None = None
-    ) -> list[dict[str, Any]]:
-        from .batches import overlaps
-
-        return overlaps(self, analysis, exclude_batch_id)

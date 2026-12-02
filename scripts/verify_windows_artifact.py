@@ -284,7 +284,7 @@ def check_shutdown(client: Client, process: subprocess.Popen[bytes], descriptor:
 
 
 def check_material(raw: bytes, version: str, output: Path) -> str:
-    """Check known synthetic values, per-file digests and frozen package identity."""
+    """Check the retained package produced by the previous version on synthetic data."""
     with zipfile.ZipFile(io.BytesIO(raw)) as package:
         require(set(package.namelist()) == MEMBER_NAMES and len(package.namelist()) == 4,
                 "Evidence package must contain exactly the four expected files.")
@@ -293,7 +293,7 @@ def check_material(raw: bytes, version: str, output: Path) -> str:
         files = {name: package.read(name) for name in MEMBER_NAMES}
     manifest = json.loads(files["导出信息.json"])
     require(manifest["application"] == {"name": "aha", "version": version},
-            "Evidence application version differs from the EXE.")
+            "Evidence application version differs from the legacy fixture.")
     summary = manifest["summary"]
     require(summary["record_count"] == ROW_COUNT
             and Decimal(summary["total_cost_usd"]) == EXPECTED_COST
@@ -320,35 +320,88 @@ def check_material(raw: bytes, version: str, output: Path) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def check_analysis(client: Client, project_id: str = "all") -> None:
+    selection = client.json("POST", "/api/analysis", {
+        "start_date": "2026-10-26", "end_date": "2026-10-26", "project_id": project_id,
+    })
+    summary = selection["summary"]
+    require(selection["usage_projection_schema_version"] == 23,
+            "Codex sync changed the internal usage projection version.")
+    require(summary["record_count"] == ROW_COUNT
+            and summary["detail_count"] == ROW_COUNT
+            and summary["total_tokens"] == EXPECTED_TOKENS
+            and Decimal(summary["total_cost_usd"]) == EXPECTED_COST
+            and selection["pending_count"] == 0,
+            "Verified usage does not match the exact synthetic totals.")
+    prefix = f"/api/analysis/{selection['analysis_id']}"
+    trend = client.json("GET", prefix + "/trend")
+    require(len(trend["points"]) == 1
+            and Decimal(trend["points"][0]["total_cost_usd"]) == EXPECTED_COST,
+            "Trend does not agree with the verified usage total.")
+    for kind in ("daily", "models"):
+        rows = client.json("GET", prefix + f"/details?kind={kind}")["rows"]
+        require(len(rows) == 1
+                and rows[0]["record_count"] == ROW_COUNT
+                and rows[0]["total_tokens"] == EXPECTED_TOKENS
+                and Decimal(rows[0]["total_cost_usd"]) == EXPECTED_COST,
+                "Grouped usage does not agree with the verified usage total.")
+    rows = client.json("GET", prefix + "/details")["rows"]
+    require(len(rows) == ROW_COUNT
+            and len({row["record_key"] for row in rows}) == ROW_COUNT
+            and all(row["model"] == EXPECTED_MODEL and row["usage_state"] == "available"
+                    and row.get("pricing_basis") for row in rows),
+            "Verified detail lost a synthetic record or its pricing basis.")
+
+
+def check_retired_routes(client: Client) -> None:
+    batch = "/api/batches/synthetic"
+    client.request("GET", "/api/batches", expected=404)
+    client.request("GET", batch, expected=404)
+    for method in ("GET", "HEAD"):
+        client.request(method, batch + "/revisions/1/download", expected=404)
+    for route in ("/api/batches", "/api/batches/preview", batch + "/analysis",
+                  batch + "/revisions", batch + "/revisions/1/status",
+                  batch + "/withdraw", batch + "/void"):
+        client.request("POST", route, {}, expected=404)
+
+
 def ledger_basis(data_dir: Path) -> dict[str, Any]:
-    """Compare published synthetic facts and owners independently of HTTP summaries."""
+    """Compare synthetic facts, project links and historical data independently of HTTP."""
     path = (data_dir / "aha.sqlite3").resolve()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA trusted_schema=OFF")
         connection.execute("BEGIN")
         try:
-            counts = {
-                table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                for table in ("usage_records", "usage_versions", "projects", "batches", "revisions",
-                              "revision_members", "usage_claims")
+            archive = {
+                table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for table in ("batches", "revisions", "revision_members", "usage_claims",
+                              "batch_events", "idempotency", "billing_sequence")
             }
             facts = connection.execute(
-                "SELECT record_key,version_id,content_hash,project_id,availability_state,"
-                "suppressed "
-                "FROM usage_records ORDER BY record_key"
+                "SELECT record_key,version_id,content_hash,project_id,suppressed,"
+                "availability_state FROM usage_records ORDER BY record_key"
             ).fetchall()
-            claims = connection.execute(
-                "SELECT record_key,batch_id,owner_version FROM usage_claims ORDER BY record_key"
+            projects = connection.execute("SELECT * FROM projects ORDER BY id").fetchall()
+            links = connection.execute(
+                "SELECT * FROM record_project_links ORDER BY record_key"
             ).fetchall()
-            return {"counts": counts, "facts": facts, "claims": claims}
+            packages = dict(connection.execute("SELECT zip_path,zip_hash FROM revisions"))
+            for name, expected in packages.items():
+                package = (data_dir / name).resolve()
+                require(package.parent == (data_dir / "packages").resolve()
+                        and digest(package) == expected,
+                        "Original package differs from its archived SHA256.")
+            return {"schema": connection.execute("PRAGMA user_version").fetchone()[0],
+                    "facts": facts, "projects": projects, "links": links,
+                    "archive": archive, "packages": packages}
         finally:
             connection.rollback()
 
 
 def restored_executable(
     executable: Path, data_dir: Path, profile: Path, env: dict[str, str],
-    *, batch_id: str, material_sha: str, expected_basis: dict[str, Any], with_tray: bool,
+    *, expected_basis: dict[str, Any], with_tray: bool,
 ) -> None:
     """A restored EXE must keep history usable while requiring a fresh source binding."""
     command = [str(executable), "--data-dir", str(data_dir), "--no-browser"]
@@ -363,23 +416,17 @@ def restored_executable(
         status = client.json("GET", "/api/status")
         require(not any(source["configured"] for source in status["sources"]),
                 "Restored ledger reused the original machine's bindings.")
-        raw = client.request("GET", f"/api/batches/{batch_id}/revisions/1/download")[2]
-        require(hashlib.sha256(raw).hexdigest() == material_sha,
-                "Restored EXE could not download the unchanged original evidence.")
-        history = client.json("POST", "/api/analysis", {
-            "start_date": "2026-10-26", "end_date": "2026-10-26",
-            "project_id": "all", "availability_mode": "all",
-        })
-        require(history["summary"]["record_count"] == ROW_COUNT
-                and Decimal(history["summary"]["total_cost_usd"]) == EXPECTED_COST,
-                "Restored history was not queryable before connecting the current source.")
+        check_analysis(client)
+        for project in expected_basis["projects"]:
+            check_analysis(client, project[0])
+        check_retired_routes(client)
         blocked = json.loads(client.request(
             "POST", "/api/sync", {"trigger": "startup"}, expected=409,
         )[2])
         require(blocked.get("code") == "source_binding_required",
                 "Restored ledger accepted startup sync without a new source confirmation.")
         require(ledger_basis(data_dir) == expected_basis,
-                "Blocked restored sync changed published facts or existing owners.")
+                "Blocked restored sync changed published facts or archived data.")
         confirmed = client.json("POST", "/api/codex-sources", {
             "kind": "windows", "root": str(profile / ".codex"),
         })
@@ -392,32 +439,40 @@ def restored_executable(
                     and job["result"]["revised_count"] == 0,
                     "Restored Codex sync duplicated or revised known usage.")
         require(ledger_basis(data_dir) == expected_basis,
-                "Restored source binding or repeat sync changed facts or existing claims.")
-        raw = client.request("GET", f"/api/batches/{batch_id}/revisions/1/download")[2]
-        require(hashlib.sha256(raw).hexdigest() == material_sha,
-                "Restored evidence changed after source binding and repeat sync.")
+                "Restored source binding or repeat sync changed the ledger basis.")
         check_shutdown(client, process, descriptor)
     finally:
         stop_process(process, client)
 
 
+def restore_archive(client: Client, raw: bytes, target: Path) -> None:
+    uploaded = client.upload_backup(raw)
+    recovered = client.transfer(client.json(
+        "POST", "/api/restore-uploads/" + uploaded + "/restore",
+        {"destination": str(target.resolve())},
+    ))
+    result = recovered["result"]
+    require(Path(result["destination"]) == target.resolve()
+            and result["archive_sha256"] == hashlib.sha256(raw).hexdigest()
+            and (target / "restore-info.json").is_file(),
+            "Complete backup did not restore into the requested independent directory.")
+
+
 def check_backup_roundtrip(
     client: Client, executable: Path, data_root: Path, profile: Path, env: dict[str, str],
-    *, batch_id: str, material_sha: str, with_tray: bool,
+    *, with_tray: bool,
 ) -> dict[str, Any]:
     from aha.migrations import SCHEMA_VERSION
 
     original_dir, recovered_dir = data_root / "store", data_root / "restored-store"
     before = ledger_basis(original_dir)
-    require(before["counts"]["usage_records"] == ROW_COUNT
-            and before["counts"]["usage_claims"] == ROW_COUNT,
-            "The backup fixture does not contain the expected facts and active claims.")
+    require(len(before["facts"]) == ROW_COUNT and not before["packages"],
+            "A fresh ledger was not limited to the expected verified activity.")
     job = client.transfer(client.json("POST", "/api/backups", {}))
     result = job["result"]
     require(result["store_schema_version"] == SCHEMA_VERSION
-            and result["counts"]["usage_records"] == ROW_COUNT
-            and result["counts"]["usage_claims"] == ROW_COUNT,
-            "Complete backup did not include synthetic facts and existing owners.")
+            and result["counts"]["usage_records"] == ROW_COUNT,
+            "Complete backup did not include the current synthetic facts.")
     _, headers, raw = client.request("GET", "/api/backups/" + job["id"] + "/download")
     backup_sha = hashlib.sha256(raw).hexdigest()
     require(backup_sha == result["sha256"] and len(raw) == result["size"]
@@ -430,30 +485,70 @@ def check_backup_roundtrip(
                 and "runtime.json" not in names and ".instance.lock" not in names
                 and not any(name.startswith("temporary/") for name in names),
                 "Complete backup omitted the database or included private runtime files.")
-    uploaded = client.upload_backup(raw)
-    recovered = client.transfer(client.json(
-        "POST", "/api/restore-uploads/" + uploaded + "/restore",
-        {"destination": str(recovered_dir.resolve())},
-    ))
-    require(Path(recovered["result"]["destination"]) == recovered_dir.resolve()
-            and recovered["result"]["archive_sha256"] == backup_sha
-            and (recovered_dir / "restore-info.json").is_file(),
-            "Complete backup did not restore into the requested independent directory.")
+    restore_archive(client, raw, recovered_dir)
     require(ledger_basis(recovered_dir) == before and ledger_basis(original_dir) == before,
-            "Backup roundtrip changed source facts or failed to preserve restored claims.")
+            "Backup roundtrip changed facts, project links or the original ledger.")
     restored_executable(
-        executable, recovered_dir, profile, env, batch_id=batch_id, material_sha=material_sha,
-        expected_basis=before, with_tray=with_tray,
+        executable, recovered_dir, profile, env, expected_basis=before, with_tray=with_tray,
     )
     require(ledger_basis(original_dir) == before,
-            "Running the restored EXE changed the original ledger or its owners.")
+            "Running the restored EXE changed the original ledger.")
     return {"sha256": backup_sha, "size": len(raw), "restored_source_rebound": True,
-            "facts": ROW_COUNT, "active_claims": ROW_COUNT,
-            "original_material_sha256": material_sha}
+            "facts": ROW_COUNT}
+
+
+def check_legacy_backup(
+    client: Client, backup: Path, executable: Path, data_root: Path, profile: Path,
+    env: dict[str, str], *, with_tray: bool,
+) -> dict[str, Any]:
+    from aha.migrations import SCHEMA_VERSION
+
+    limit = 8 * 1024 * 1024
+    require(0 < backup.stat().st_size <= limit, "Expected the small synthetic legacy backup.")
+    raw = backup.read_bytes()
+    reference = data_root / "legacy-reference"
+    (reference / "packages").mkdir(parents=True)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        require(sum(item.file_size for item in archive.infolist()) <= limit,
+                "Synthetic legacy backup exceeded the expansion budget.")
+        manifest = json.loads(archive.read("manifest.json"))
+        require(manifest["store_schema_version"] == 7,
+                "Expected the legacy backup produced before reimbursement retirement.")
+        (reference / "aha.sqlite3").write_bytes(archive.read("aha.sqlite3"))
+        for name in archive.namelist():
+            if name.startswith("packages/"):
+                member = reference / name
+                require(member.resolve().parent == (reference / "packages").resolve()
+                        and member.suffix == ".zip" and not member.exists(),
+                        "Synthetic legacy archive has an invalid package path.")
+                member.write_bytes(archive.read(name))
+    before = ledger_basis(reference)
+    require(before["schema"] == 7 and len(before["facts"]) == ROW_COUNT
+            and all(row[-1] == "claimed" for row in before["facts"])
+            and len(before["packages"]) == 3,
+            "Synthetic legacy ledger lacks the expected occupied records or history.")
+    for index, name in enumerate(sorted(before["packages"]), start=1):
+        check_material((reference / name).read_bytes(), manifest["application_version"],
+                       data_root / f"legacy-material-{index}")
+    recovered = data_root / "restored-legacy"
+    restore_archive(client, raw, recovered)
+    upgraded = {**before, "schema": SCHEMA_VERSION,
+                "facts": [(*row[:-1], "available") for row in before["facts"]]}
+    require(ledger_basis(recovered) == upgraded,
+            "Legacy backup altered historical records, original packages or project links.")
+    restored_executable(
+        executable, recovered, profile, env, expected_basis=upgraded, with_tray=with_tray,
+    )
+    require(digest(backup) == hashlib.sha256(raw).hexdigest(),
+            "Restoring changed the original legacy archive.")
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "from_schema": before["schema"],
+            "to_schema": SCHEMA_VERSION, "original_package_sha256": sorted(
+                before["packages"].values()), "previously_claimed_facts": ROW_COUNT}
 
 
 def verify(
     executable: Path, source_root: Path, data_root: Path, *, with_tray: bool = False,
+    legacy_backup: Path | None = None,
 ) -> dict[str, Any]:
     require(sys.platform == "win32", "Run artifact verification with native Windows Python.")
     version = read_source_version(source_root)
@@ -473,8 +568,9 @@ def verify(
     command = [str(executable), "--data-dir", str(data_dir), "--no-browser"]
     if not with_tray:
         command.append("--no-tray")
-    batch_id, material_sha = "", ""
+    project_id = ""
     full_backup: dict[str, Any] = {}
+    legacy_restore: dict[str, Any] = {}
     for iteration in range(2):
         process = subprocess.Popen(command, cwd=profile, env=env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -543,41 +639,22 @@ def verify(
                         "Recovered Codex source duplicated known usage.")
                 for endpoint in ("/api/source/sql", "/api/source/sqlite", "/api/source/binding"):
                     client.request("POST", endpoint, {}, expected=404)
-                analysis = client.json("POST", "/api/analysis", {
-                    "start_date": "2026-10-26", "end_date": "2026-10-26",
-                    "project_id": "all", "availability_mode": "available",
+                check_analysis(client)
+                check_retired_routes(client)
+                project = client.json("POST", "/api/projects", {"name": "合成项目"})["project"]
+                project_id = project["id"]
+                client.json("POST", "/api/assignments", {
+                    "session_ids": [fixtures["SESSION"]], "project_id": project_id,
                 })
-                require(analysis["summary"]["record_count"] == ROW_COUNT,
-                        "Incremental or compressed replay duplicated synthetic usage.")
-                require(analysis["usage_projection_schema_version"] == 23,
-                        "Codex sync changed the internal usage projection version.")
-                saved = client.json("POST", "/api/batches", {
-                    "analysis_id": analysis["analysis_id"],
-                    "claim": {"purpose": "合成成品验收", "amount": "", "currency": "CNY",
-                              "amount_note": ""},
-                    "idempotency_key": "artifact-verification-save-0001",
-                })
-                batch_id = saved.get("batch_id", saved.get("id", ""))
-                require(bool(batch_id), "Save did not return an evidence batch.")
-                raw = client.request("GET", f"/api/batches/{batch_id}/revisions/1/download")[2]
-                material_sha = check_material(raw, version, data_root / "material")
-                with zipfile.ZipFile(io.BytesIO(raw)) as material:
-                    material_manifest = json.loads(material.read("导出信息.json"))
-                require(material_manifest["usage_projection_schema_version"] == 23
-                        and material_manifest["source_schema_version"] == 23
-                        and material_manifest["source_schema_version_scope"]
-                        == "normalized_usage_projection",
-                        "Frozen material mislabeled the internal projection.")
-                require(material_manifest["usage_sources"] == {"codex_native": ROW_COUNT}
-                        and bool(material_manifest["pricing_references"])
-                        and all(
-                            member.get("pricing_basis") for member in material_manifest["members"]
-                        ),
-                        "Native evidence is missing the source or model price basis.")
+                check_analysis(client, project_id)
                 full_backup = check_backup_roundtrip(
-                    client, executable, data_root, profile, env, batch_id=batch_id,
-                    material_sha=material_sha, with_tray=with_tray,
+                    client, executable, data_root, profile, env, with_tray=with_tray,
                 )
+                if legacy_backup is not None:
+                    legacy_restore = check_legacy_backup(
+                        client, legacy_backup, executable, data_root, profile, env,
+                        with_tray=with_tray,
+                    )
                 reopened = subprocess.run(command, cwd=profile, env=env,
                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                           timeout=30, check=False)
@@ -600,17 +677,16 @@ def verify(
                         and job["result"]["new_count"] == 0
                         and job["result"]["revised_count"] == 0,
                         "Automatic Codex sync after restart changed known usage.")
-                raw = client.request("GET", f"/api/batches/{batch_id}/revisions/1/download")[2]
-                require(hashlib.sha256(raw).hexdigest() == material_sha,
-                        "Frozen evidence changed after a complete restart.")
+                check_analysis(client, project_id)
+                check_retired_routes(client)
             check_shutdown(client, process, descriptor)
         finally:
             stop_process(process, client)
     return {
         "schema_version": 1, "verified": True, "version": version,
         "executable_sha256": digest(executable), "pe_version": resource,
-        "material_sha256": material_sha,
         "complete_backup": full_backup,
+        "legacy_backup": legacy_restore or None,
         "verified_at": datetime.now(BEIJING).isoformat(timespec="seconds"),
         "scopes": ["native-exe", "pe-version", "http-authentication", "resource-bytes",
                    "codex-windows-incremental", "codex-archive-idempotence",
@@ -618,8 +694,9 @@ def verify(
                    "codex-configured-startup", "usage-projection-23",
                    "full-backup-download", "chunked-backup-upload", "new-directory-restore",
                    "restored-source-rebinding", "restored-repeat-sync-idempotence",
-                   "frozen-material", "same-directory-reopen", "persistent-restart",
-                   "shutdown-cleanup"],
+                   "verified-usage-and-project", "reimbursement-routes-retired",
+                   "same-directory-reopen", "persistent-restart", "shutdown-cleanup",
+                   *(["legacy-backup-original-packages"] if legacy_restore else [])],
         "tray_enabled": with_tray, "tray_physical_checked": False,
         "browser_driven": False, "office_checked": False, "manual_checks": [],
     }
@@ -632,10 +709,12 @@ def main() -> None:
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--with-tray", action="store_true")
+    parser.add_argument("--legacy-backup", type=Path, help="Synthetic schema 7 fixture")
     args = parser.parse_args()
     try:
         result = verify(args.exe.resolve(strict=True), args.source_root.resolve(strict=True),
-                        args.data_root.resolve(), with_tray=args.with_tray)
+                        args.data_root.resolve(), with_tray=args.with_tray,
+                        legacy_backup=args.legacy_backup)
     except Exception as error:
         result = {"schema_version": 1, "verified": False, "error_code": type(error).__name__,
                   "message": str(error) if isinstance(error, VerificationError)

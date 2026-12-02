@@ -1,202 +1,82 @@
-"""Dense-scope claim refreshes must use related index ranges, not pairwise scans."""
+"""Dense reconciliation state refresh uses indexed record and coverage lookups."""
 
 from __future__ import annotations
 
-import json
+import sqlite3
 import tempfile
 import unittest
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
-from unittest.mock import patch
 
-from test_native_sync import LOCAL, usage
-from test_storage_helpers import claim, detail, rollup, source_data
+from test_storage_helpers import detail, source_data
 
-from aha import claims, ledger, queries
+from aha import ledger
 from aha.domain import record_key
 from aha.storage import Store
 
 
-@contextmanager
-def dense_store(count: int, *, backlog: bool = False) -> Iterator[tuple[Store, dict, str]]:
-    """30% persistent owners, a semantic overlap, and optional unrelated open cases."""
-    with tempfile.TemporaryDirectory(prefix="aha-dense-claims-") as directory:
-        store = Store(Path(directory))
-        try:
-            base = detail()["created_at"]
-            main = [detail(str(i), created_at=base + i) for i in range(count)]
-            historical = [detail(f"old-{i}", created_at=base - 86400 - i)
-                          for i in range(count // 5)] if backlog else []
-            store.sync_data(source_data([*main, *historical]), trust="live")
-            project = store.save_project(None, "baseline", "", [])["project"]["id"]
-            store.assign_keys(
-                [record_key(row) for i, row in enumerate(main) if i % 10 < 3], project
-            )
-            saved = store.create_batch(store.analyze("2026-10-26", "2026-10-26", project),
-                                       claim(), "baseline")
-            if historical:
-                backup = source_data([{**row, "total_cost_usd": "0.5"} for row in historical])
-                backup["source"]["name"] = "backlog.sql"
-                store.sync_data(backup)
-                empty_backup = source_data([])
-                empty_backup["source"]["name"] = "backlog.sql"
-                store.sync_data(empty_backup)
-            store.sync_data(source_data([
-                *main, *historical, {**main[0], "request_id": "semantic-overlap"},
-            ]), trust="live")
-            scope = store._db.execute(
-                "SELECT scope_key FROM usage_records WHERE record_key=?", (record_key(main[0]),)
-            ).fetchone()[0]
-            store._db.execute("ANALYZE")
-            yield store, saved, scope
-        finally:
-            store.close()
-
-
-def measured(connection, action) -> tuple[Any, int]:
-    instructions = 0
-
-    def progress():
-        nonlocal instructions
-        instructions += 100
-        return 0
-
-    connection.set_progress_handler(progress, 100)
-    try:
-        result = action()
-    finally:
-        connection.set_progress_handler(None, 0)
-    return result, instructions
-
-
-def snapshot(store: Store) -> dict[str, Any]:
-    return {"claims": [
-        {"member": json.loads(row["member_json"]),
-         "owner": {"batch_id": row["batch_id"], "version": row["owner_version"],
-                   "number": f"AHA-{row['number']:06d}", "status": "draft", "lifecycle": "active"}}
-        for row in store._db.execute(
-            "SELECT c.*,b.number FROM usage_claims c JOIN batches b ON b.id=c.batch_id"
-        )
-    ]}
-
-
 class DenseAvailabilityTests(unittest.TestCase):
-    def test_refresh_density_doubles_work_linearly_and_preserves_reference_decisions(self) -> None:
+    def measured_refresh(self, connection: sqlite3.Connection, scopes: set[str]) -> int:
+        instructions = 0
+
+        def progress():
+            nonlocal instructions
+            instructions += 100
+            return 0
+
+        connection.set_progress_handler(progress, 100)
+        try:
+            ledger.refresh_availability(connection, scopes)
+        finally:
+            connection.set_progress_handler(None, 0)
+        return instructions
+
+    def test_dense_reconciliation_refresh_is_linear_and_marks_only_candidates(self) -> None:
         for backlog in (False, True):
             with self.subTest(backlog=backlog):
                 work = []
                 for count in (200, 400):
-                    with dense_store(count, backlog=backlog) as (store, _, scope):
-                        analysis = store.analyze(
-                            "2026-10-26", "2026-10-26", availability_mode="all"
-                        )
-                        rows = list(store.iter_analysis_rows(analysis))
-                        members = [claims.member_from_row(row, row["kind"]) for row in rows]
-                        expected = claims.evaluate(members, snapshot(store))
-                        excluded = {
-                            entry["key"]: entry["reasons"] for entry in expected["excluded"]
-                        }
-
-                        def refresh():
+                    with tempfile.TemporaryDirectory() as directory:
+                        store = Store(Path(directory))
+                        try:
+                            start = detail()["created_at"]
+                            main = [detail(str(i), created_at=start + i) for i in range(count)]
+                            history = [
+                                detail(f"past-{i}", created_at=start - 86400 - i)
+                                for i in range(count // 5)
+                            ] if backlog else []
+                            store.sync_data(source_data([*main, *history]), trust="live")
+                            pending = {record_key(row) for row in main[::4]}
+                            unrelated = {record_key(row) for row in history}
                             with store._transaction():
-                                ledger.refresh_availability(store._db, {scope})
-
-                        _, steps = measured(store._db, refresh)
-                        work.append(steps)
-                        actual = {
-                            row["record_key"]: (row["availability_state"], row["usage_reason"])
-                            for row in store._db.execute(
-                                "SELECT * FROM usage_records WHERE scope_key=?", (scope,)
+                                db = store._db
+                                for key in pending | unrelated:
+                                    ledger.create_case(
+                                        db, "native_uncertain", "合成待核对用量。", {}, key=key,
+                                    )
+                                scope = db.execute(
+                                    "SELECT scope_key FROM usage_records WHERE record_key=?",
+                                    (record_key(main[0]),),
+                                ).fetchone()[0]
+                                db.execute("ANALYZE")
+                                work.append(self.measured_refresh(db, {scope}))
+                                actual = {
+                                    row["record_key"]: (
+                                        row["availability_state"], row["usage_reason"],
+                                    )
+                                    for row in db.execute(
+                                        "SELECT * FROM usage_records WHERE scope_key=?", (scope,)
+                                    )
+                                }
+                            self.assertEqual(actual, {
+                                record_key(row): (("pending", "reconciliation") if index % 4 == 0
+                                                  else ("available", ""))
+                                for index, row in enumerate(main)
+                            })
+                            summary = store.analyze("2026-10-26", "2026-10-26")
+                            self.assertEqual(summary["pending_count"], len(pending))
+                            self.assertEqual(
+                                summary["summary"]["record_count"], count - len(pending),
                             )
-                        }
-                        for row in rows:
-                            reasons = excluded.get(row["record_key"], [])
-                            decision = (("claimed", "identity") if "identity" in reasons
-                                        else ("pending", "overlap") if reasons
-                                        else ("available", ""))
-                            self.assertEqual(actual[row["record_key"]], decision)
-                self.assertLess(work[1], work[0] * 2.5,
-                                f"dense peer claims/cases caused quadratic refresh: {work}")
-
-    def test_target_and_fifty_owner_explanations_do_not_scan_peer_detail_claims(self) -> None:
-        target_work, owner_work = [], []
-        for count in (200, 400):
-            with dense_store(count, backlog=True) as (store, saved, _):
-                analysis = store.analyze("2026-10-26", "2026-10-26", availability_mode="all")
-                rows = list(store.iter_analysis_rows(analysis))
-                members = [claims.member_from_row(row, row["kind"]) for row in rows]
-                expected = claims.evaluate(members, snapshot(store), saved["id"])
-                where, parameters = queries._filters({**analysis, "availability_mode": "available",
-                                                       "target_batch_id": saved["id"]})
-                selected, steps = measured(store._db, lambda: {
-                    row[0] for row in store._db.execute(
-                        "SELECT r.record_key FROM usage_records r WHERE " + where, parameters
-                    )
-                })
-                self.assertEqual(selected, set(expected["available_keys"]))
-                target_work.append(steps)
-                records = store._db.execute(
-                    "SELECT r.*,v.payload_json,'' AS project_name FROM usage_records r "
-                    "JOIN usage_versions v ON v.id=r.version_id "
-                    "WHERE r.availability_state='claimed' ORDER BY r.record_key LIMIT 50"
-                ).fetchall()
-                owners, steps = measured(store._db, lambda: [
-                    queries._enrich_row(store, store._db, row, owners=True)["usage_owners"]
-                    for row in records
-                ])
-                self.assertTrue(all(value == [{"batch_id": saved["id"], "version": 1}]
-                                    for value in owners))
-                owner_work.append(steps)
-        self.assertLess(target_work[1], target_work[0] * 2.5, target_work)
-        self.assertLessEqual(owner_work[1], owner_work[0] + 500, owner_work)
-
-    def test_archived_owner_covers_paired_day_until_voided(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            store = Store(Path(directory))
-            try:
-                first = detail("old-request", model="old-unrelated")
-                store.sync_data(source_data([first]), trust="live")
-                saved = store.create_batch(
-                    store.analyze("2026-10-26", "2026-10-26"), claim(), "archived-owner",
-                )
-                peer = usage("peer", model="modern-label", pricing_model="shared-price")
-                peer.evidence["snapshot_timestamp"] = "2026-10-25T15:59:59.999999+00:00"
-
-                def scan(source, load_cursor, on_event, on_cursor, *, cancel):
-                    on_event(peer)
-                    return {"files": 1, "bytes_read": 1, "events": 1, "coverage": "complete",
-                            "issues": {}, "first_at": None, "last_at": None}
-
-                with patch("aha.native_sync.scan_source", side_effect=scan):
-                    store.sync_codex(LOCAL, "paired-fixture")
-                member = claims.member_from_row(
-                    rollup(date="2026-10-25", model="old-label", pricing_model="shared-price"),
-                    "rollup",
-                )
-                with store._transaction():
-                    store._db.execute(
-                        "INSERT INTO usage_claims VALUES(?,?,?,'rollup',?,NULL,?)",
-                        (member["key"], saved["id"], 1, claims.scope_key(member),
-                         store._encode(member)),
-                    )
-                    ledger.refresh_availability(store._db)
-                detail_row = store._db.execute(
-                    "SELECT r.*,v.payload_json,'' AS project_name FROM usage_records r "
-                    "JOIN usage_versions v ON v.id=r.version_id WHERE r.record_key=?",
-                    (record_key(peer.row),),
-                ).fetchone()
-                self.assertEqual(
-                    (detail_row["availability_state"], detail_row["usage_reason"]),
-                    ("pending", "overlap"),
-                )
-                self.assertEqual(queries._enrich_row(
-                    store, store._db, detail_row, owners=True,
-                )["usage_owners"], [{"batch_id": saved["id"], "version": 1}])
-                store.void_batch(saved["id"], saved["generation"], "历史占用作废", "release")
-                result = store.analyze("2026-10-26", "2026-10-26")
-                self.assertEqual(result["summary"]["record_count"], 2)
-                self.assertEqual(result["pending_count"], 0)
-            finally:
-                store.close()
+                        finally:
+                            store.close()
+                self.assertLess(work[1], work[0] * 2.5, f"dense refresh work was {work}")

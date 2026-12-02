@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_storage_helpers import claim, detail, metadata, source_data
+from legacy_billing_fixtures import archive_usage
+from test_storage_helpers import detail, metadata, source_data
 
 from aha.domain import AppError
 from aha.storage import Store
@@ -34,12 +35,14 @@ class ProjectDirectoryTests(unittest.TestCase):
         owner = self.store.save_project(None, "已绑定项目", "", ["/owned"])["project"]["id"]
         paths = ("/unused", "/unused/child", "/owned/child", r"C:\Demo\Spare", "c:/demo/spare/.")
         self.sync_paths(*paths)
-        project = self.store.analyze("2026-10-01", "2026-10-31", owner)
-        batch = self.store.create_batch(project, claim(), "visibility-frozen-package")
-        package, _ = self.store.download(batch["id"], 1)
+        with self.store.read_connection() as connection:
+            key = connection.execute(
+                "SELECT record_key FROM usage_records WHERE project_id=?", (owner,)
+            ).fetchone()[0]
+        _, (package,) = archive_usage(self.store, [key])
         frozen = package.read_bytes()
         revisions = self.store.revisions()
-        analysis = self.store.analyze("2026-10-01", "2026-10-31", availability_mode="all")
+        analysis = self.store.analyze("2026-10-01", "2026-10-31")
         association = self.store.association_status()
         initial = self.store.project_directories()
         self.assertEqual(initial["visibility_revision"], 0)
@@ -62,7 +65,7 @@ class ProjectDirectoryTests(unittest.TestCase):
         )
         self.assertEqual(self.store.revisions(), revisions)
         self.store.validate_analysis(analysis)
-        after = self.store.analyze("2026-10-01", "2026-10-31", availability_mode="all")
+        after = self.store.analyze("2026-10-01", "2026-10-31")
         self.assertEqual(after["summary"], analysis["summary"])
         self.assertEqual(self.store.association_status(), association)
         self.assertEqual(package.read_bytes(), frozen)

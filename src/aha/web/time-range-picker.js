@@ -39,12 +39,6 @@ window.AhaTimeRange = (() => {
     return {start_at: `${result.start_date}T00:00:00+08:00`, end_before: iso(Date.parse(`${result.end_date}T00:00:00+08:00`) + 86400000),
       precision: "day", intent: {kind: "legacy_dates", start_date: result.start_date, end_date: result.end_date}};
   }
-  function editableIntent(result) {
-    const range = fromAnalysis(result);
-    if (!range) return {kind: "preset", preset: "today", follow_now: true};
-    if (["preset", "custom"].includes(range.intent?.kind)) return clone(range.intent);
-    return {kind: "custom", start: range.start_at.slice(0, 16), end: inclusiveEnd(range).slice(0, 16), follow_now: false};
-  }
   class Picker {
     constructor(root, {id, label = "时间范围", context, onApply}) {
       this.root = root; this.id = id; this.label = label; this.context = context; this.onApply = onApply;
@@ -434,5 +428,5 @@ window.AhaTimeRange = (() => {
       this.applying = false; this.close(); this.abort.abort(); this.root.replaceChildren();
     }
   }
-  return {create: (root, options) => new Picker(root, options), describe, fromAnalysis, editableIntent, name};
+  return {create: (root, options) => new Picker(root, options), describe, fromAnalysis, name};
 })();

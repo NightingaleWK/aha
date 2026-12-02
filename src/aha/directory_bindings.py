@@ -159,7 +159,6 @@ def _evaluate(
         "total_cost_usd": "0",
         "changed_count": 0,
         "already_assigned_count": 0,
-        "claimed_count": 0,
         "pending_count": 0,
         "recovered_sessions": 0,
     }
@@ -188,13 +187,14 @@ def _evaluate(
         summary["detail_count"] += 1
         summary["changed_count"] += int(changed)
         summary["already_assigned_count"] += int(previous == draft["id"])
-        summary["claimed_count"] += int(row["availability_state"] == "claimed")
-        summary["pending_count"] += int(row["availability_state"] == "pending")
-        total.step(row["total_cost_usd"])
+        pending = row["availability_state"] == "pending"
+        summary["pending_count"] += int(pending)
+        cost = "0" if pending else row["total_cost_usd"]
+        total.step(cost)
         group = directory_groups[sessions[row["session_id"]]]
         group["detail_count"] += 1
         group["sessions"].add(row["session_id"])
-        group["cost"].step(row["total_cost_usd"])
+        group["cost"].step(cost)
         change = change_groups.setdefault(
             previous,
             {
@@ -207,7 +207,7 @@ def _evaluate(
             },
         )
         change["detail_count"] += 1
-        change["cost"].step(row["total_cost_usd"])
+        change["cost"].step(cost)
         digest.update(
             canonical_bytes(
                 [
@@ -262,10 +262,8 @@ def _evaluate(
         warnings.append("移除的目录将停止后续自动识别，已确认的历史记录仍保留在原项目。")
     if summary["recovered_sessions"]:
         warnings.append("将采用已留存的唯一有效历史目录，旧电脑日志不存在也可恢复关联。")
-    if summary["claimed_count"]:
-        warnings.append("已占用记录的项目归属会调整，报销占用和已保存材料保持原样。")
     if summary["pending_count"]:
-        warnings.append("待核对记录一并关联项目，其费用仍需完成原有核对。")
+        warnings.append("待核对记录一并关联项目，其费用待核实后计入合计。")
     if not roots:
         warnings.append("没有选择目录，将仅保存项目；不会猜测或分配用量记录。")
     warnings.append("只关联有明确目录依据的明细；无目录、冲突依据及历史日汇总不会被猜入项目。")

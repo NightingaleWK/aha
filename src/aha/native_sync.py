@@ -11,7 +11,7 @@ from functools import partial
 from time import monotonic, perf_counter
 from typing import TYPE_CHECKING, Any
 
-from . import claims, ledger
+from . import ledger
 from .codex_sessions import CodexSource, NativeUsage, _timestamp, scan_source
 from .domain import (
     BEIJING,
@@ -169,13 +169,18 @@ class NativeBatch:
                     result[key] = boundary(values) if values else None
         return result
 
+    def _paired_second(self, evidence_json: str) -> int | None:
+        evidence = self.store._decode(evidence_json)
+        if evidence.get("kind") == "response":
+            snapshot = _timestamp(evidence.get("snapshot_timestamp"))
+            if snapshot is not None:
+                # A paired token count can straddle a second or local midnight.
+                return snapshot[0]
+        return None
+
     def check_history(self, payload: dict[str, Any], projection: dict[str, Any]) -> bool:
         db = self.store._db
         key = projection["record_key"]
-        info = {
-            "date": projection["day"], "model": projection["model"],
-            "candidate_summary": ledger.reconciliation_usage_summary(payload),
-        }
         observed = self.spool.execute("""
             SELECT pending_reason,evidence_json FROM observed WHERE record_key=?
             ORDER BY pending_reason IS NOT NULL,rowid LIMIT 1
@@ -183,31 +188,34 @@ class NativeBatch:
         if observed and observed[0] is not None:
             ledger.create_case(
                 db, "native_uncertain", "原生日志缺少可核实的用量依据，暂未计入合计。",
-                {**info, "pending_reason": observed[0]}, key=key, source_id=self.source_id,
-            )
-            return True
-        paired_seconds: tuple[int, ...] = ()
-        if observed:
-            evidence = self.store._decode(observed[1])
-            snapshot = _timestamp(evidence.get("snapshot_timestamp"))
-            if evidence.get("kind") == "response" and snapshot is not None:
-                # The paired token_count can straddle a second or local midnight.
-                paired_seconds = (snapshot[0],)
-        details, session = ledger.historical_detail_overlap(db, payload, projection, paired_seconds)
-        if len(details) == 1:
-            ledger.create_case(
-                db, "identity", "原生明细可能与已入账历史重复，请核对消费身份。",
-                {**info, "other_record_key": details[0]}, key=key, source_id=self.source_id,
-            )
-        elif details or session:
-            ledger.create_case(
-                db, "native_overlap", "原生明细可能属于已入账历史，确认独立消费后才会计入合计。",
-                {**info, "pending_reason": "historical_session"},
+                {"date": projection["day"], "model": projection["model"],
+                 "candidate_summary": ledger.reconciliation_usage_summary(payload),
+                 "pending_reason": observed[0]},
                 key=key, source_id=self.source_id,
             )
-        else:
+            return True
+        paired = self._paired_second(observed[1]) if observed else None
+        return ledger.review_native_history_overlap(
+            db, payload, projection, self.source_id, (paired,) if paired is not None else ()
+        )
+
+    def _check_late_history_pair(self, row: sqlite3.Row, accepted: sqlite3.Row) -> bool:
+        paired = self._paired_second(row["evidence_json"])
+        if paired is None or paired == accepted["event_time"]:
             return False
-        return True
+        db = self.store._db
+        key = accepted["record_key"]
+        if db.execute("""
+            SELECT 1 FROM reconciliation_cases
+            WHERE record_key IN (?,?) AND type IN ('identity','native_overlap')
+              AND state IN ('open','resolved') LIMIT 1
+        """, (key, row["record_key"])).fetchone():
+            return False
+        payload = self.store._decode(accepted["payload_json"])
+        projection = {**ledger.record_projection(payload, "detail"), "record_key": key}
+        return ledger.review_native_history_overlap(
+            db, payload, projection, self.source_id, (paired,)
+        )
 
     def check_snapshot_pair(self, row: sqlite3.Row, accepted: sqlite3.Row, run_id: str) -> bool:
         evidence = self.store._decode(row["evidence_json"])
@@ -266,11 +274,6 @@ class NativeBatch:
     def publish(self, stager: _Stager, scopes: set[str], counts: dict[str, int]) -> bool:
         db = self.store._db
         has_aliases = db.execute("SELECT 1 FROM record_aliases LIMIT 1").fetchone() is not None
-        has_archived_claims = db.execute(
-            "SELECT 1 FROM usage_claims INDEXED BY usage_claim_archived_day "
-            "WHERE kind='rollup' LIMIT 1"
-        ).fetchone() is not None
-        archived_claim = claims.archived_claim_lookup("?1", "?2", "?3", "?4")
         changed_cases = False
         for row in self.spool.execute("""
             SELECT * FROM observed ORDER BY record_key,pending_reason IS NOT NULL,rowid
@@ -309,20 +312,8 @@ class NativeBatch:
                 changed_cases = True
                 continue
             if accepted["content_hash"] == row["content_hash"]:
-                # A newly paired snapshot can expose a frozen claim covering
-                # another day even when the amount and event identity did not change.
-                if (
-                    added_evidence and has_archived_claims
-                    and accepted["availability_state"] == "available"
-                    and db.execute(
-                        f"SELECT 1 WHERE EXISTS({archived_claim})",
-                        (accepted["day"], accepted["model"], accepted["pricing_model"],
-                         accepted["version_id"]),
-                    ).fetchone()
-                ):
-                    scopes.add(accepted["scope_key"])
-                    changed_cases = True
-                if self.check_snapshot_pair(row, accepted, stager.run_id):
+                late_overlap = added_evidence and self._check_late_history_pair(row, accepted)
+                if late_overlap or self.check_snapshot_pair(row, accepted, stager.run_id):
                     counts["pending_count"] += 1
                     changed_cases = True
                     scopes.add(accepted["scope_key"])

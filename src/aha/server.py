@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, backup, codex_sessions, quota_scope, source_bindings, time_ranges
-from .domain import AppError, content_hash, parse_date
+from .domain import AppError, parse_date
 from .instance import PROTOCOL_VERSION, profile_id
 from .storage import Store
 
@@ -72,12 +72,6 @@ def _project_id(body: dict[str, Any]) -> str | None:
         return None
     if not isinstance(value, str) or not re.fullmatch(SAFE_ID, value):
         raise AppError("invalid_project", "请选择有效项目。")
-    return value
-
-
-def _version(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise AppError("invalid_version", "版本号不正确。")
     return value
 
 
@@ -842,93 +836,24 @@ class Application:
                 signal.set()
             return job
 
-    def _analysis(self, analysis_id: str, *, check_claims: bool = True) -> dict[str, Any]:
+    def _analysis(self, analysis_id: str) -> dict[str, Any]:
         with self.lock:
             result = self.analyses.get(analysis_id)
         if result is None:
-            raise AppError("analysis_expired", "预览已过期，请更新预览后保存。", 409)
-        self.store.validate_analysis(result, check_claims=check_claims)
-        if check_claims and result.get("target_batch_id"):
-            batch = self.store.batch_detail(result["target_batch_id"])
-            if (
-                not batch["can_edit"]
-                or batch["generation"] != result["expected_generation"]
-                or batch["active_version"] != result["expected_active_version"]
-            ):
-                raise AppError("stale_batch", "报销记录已变化，请刷新后重试。", 409)
+            raise AppError("analysis_expired", "预览已过期，请重新查询。", 409)
+        self.store.validate_analysis(result)
         return result
 
-    def _editable_batch(self, body: dict[str, Any], batch_id: str) -> dict[str, Any]:
-        batch = self.store.batch_detail(batch_id)
-        if batch["lifecycle"] == "voided":
-            raise AppError("batch_voided", "这条报销记录已作废，请新建记录。", 409)
-        if batch.get("archived_usage"):
-            raise AppError("legacy_batch_archived", "这条历史报销可查看和下载原材料。", 409)
-        if not batch["can_edit"]:
-            raise AppError("inactive_revision", "当前记录不能修改，请先核对报销状态。", 409)
-        if batch["generation"] != _generation(body) or batch["active_version"] != _version(
-            body.get("base_version")
-        ):
-            raise AppError("stale_batch", "报销记录已变化，请刷新后重试。", 409)
-        return batch
-
-    def _batch_analysis(
-        self, body: dict[str, Any], batch_id: str | None, *, for_save: bool = False
-    ) -> dict[str, Any]:
-        if body.get("analysis_id"):
-            result = self._analysis(
-                _string(body, "analysis_id", limit=128), check_claims=not for_save
-            )
-            if result.get("target_batch_id") != batch_id:
-                raise AppError("analysis_target_mismatch", "请为这条报销记录重新预览用量。", 409)
-            if batch_id is not None and (
-                result["expected_generation"] != _generation(body)
-                or result["expected_active_version"] != _version(body.get("base_version"))
-            ):
-                raise AppError("stale_batch", "报销记录已变化，请刷新后重试。", 409)
-            return result
-        if batch_id is None:
-            raise AppError("analysis_required", "请先更新用量预览。")
-        batch = self._editable_batch(body, batch_id)
-        current = next(
-            item for item in batch["revisions"] if item["version"] == batch["active_version"]
-        )
-        result = copy.deepcopy(current["analysis"])
-        result.update(
-            {
-                "frozen_basis": {"batch_id": batch_id, "version": batch["active_version"]},
-                "target_batch_id": batch_id,
-                "expected_generation": batch["generation"],
-                "expected_active_version": batch["active_version"],
-                "availability_mode": "available",
-            }
-        )
-        return result
-
-    def _new_analysis(self, body: dict[str, Any], batch_id: str | None = None) -> dict[str, Any]:
-        if batch_id is None and any(
-            key in body for key in ("target_batch_id", "exclude_batch_id", "batch_id")
-        ):
-            raise AppError("invalid_analysis_target", "请通过报销记录选择要修改的用量。")
-        batch = self._editable_batch(body, batch_id) if batch_id else None
-        mode = _string(body, "availability_mode", "available", 16)
-        if batch_id and mode != "available":
-            raise AppError("read_only_analysis", "修改报销记录时请选择可用用量。", 409)
-        options = {
-            "availability_mode": mode,
-            "target_batch_id": batch_id,
-            "expected_generation": batch["generation"] if batch else None,
-            "expected_active_version": batch["active_version"] if batch else None,
-        }
+    def _new_analysis(self, body: dict[str, Any]) -> dict[str, Any]:
         project = _string(body, "project_id", "all", 128)
         if "time_range" in body:
             if "start_date" in body or "end_date" in body:
                 raise AppError("invalid_time_range", "请只选择一种时间范围格式。")
-            result = self.store.analyze_time_range(body["time_range"], project, **options)
+            result = self.store.analyze_time_range(body["time_range"], project)
         else:
             result = self.store.analyze(
                 _string(body, "start_date", limit=10),
-                _string(body, "end_date", limit=10), project, **options,
+                _string(body, "end_date", limit=10), project,
             )
         requested = body.get("classification_revision", result["classification_revision"])
         if (
@@ -944,20 +869,6 @@ class Application:
             while len(self.analyses) > 24:
                 self.analyses.popitem(last=False)
         return result
-
-    def _claim(self, body: dict[str, Any]) -> dict[str, Any]:
-        claim = body.get("claim", {})
-        if not isinstance(claim, dict):
-            raise AppError("invalid_claim", "申请说明格式不正确。")
-        amount = claim.get("amount")
-        if amount is not None and (not isinstance(amount, str) or len(amount) > 128):
-            raise AppError("invalid_amount", "申请金额格式不正确。")
-        return {
-            "purpose": _string(claim, "purpose", limit=4000),
-            "amount": amount,
-            "currency": _string(claim, "currency", "CNY", 3),
-            "amount_note": _string(claim, "amount_note", limit=4000),
-        }
 
     def _quota_read(self, path: str, query: dict[str, list[str]]) -> dict[str, Any]:
         if path == "/api/quota-cycles":
@@ -1063,10 +974,6 @@ class Application:
                 {key: values[0] for key, values in query.items() if key in FILTER_FIELDS},
                 cursor=query.get("cursor", [None])[0], size=size,
             )
-        if path == "/api/batches":
-            return {"batches": self.store.list_batches()}
-        if match := re.fullmatch(r"/api/batches/" + SAFE_ID, path):
-            return self.store.batch_detail(match[1])
         if match := re.fullmatch(r"/api/analysis/" + SAFE_ID + r"/trend", path):
             return self.store.analysis_trend(self._analysis(match[1]))
         if match := re.fullmatch(r"/api/analysis/" + SAFE_ID + r"/details", path):
@@ -1203,50 +1110,6 @@ class Application:
             return result
         if path == "/api/analysis":
             return self._new_analysis(body)
-        if match := re.fullmatch(r"/api/batches/" + SAFE_ID + r"/analysis", path):
-            return self._new_analysis(body, match[1])
-        if path == "/api/batches/preview":
-            batch_id = (
-                None
-                if body.get("batch_id") is None
-                else _string(body, "batch_id", limit=128) or None
-            )
-            result = self._batch_analysis(body, batch_id)
-            if result["availability_mode"] != "available":
-                raise AppError("read_only_analysis", "全部用量仅供查看，请切换到可用用量。", 409)
-            if not result["summary"]["record_count"]:
-                raise AppError("empty_analysis", "当前没有可用用量，请调整项目或日期。", 409)
-            conflicts = self.store.overlaps(result, batch_id)
-            return {"overlaps": conflicts, "conflicts": conflicts, "blocking": bool(conflicts)}
-        if path == "/api/batches" or re.fullmatch(r"/api/batches/" + SAFE_ID + r"/revisions", path):
-            batch_id = None if path == "/api/batches" else path.split("/")[3]
-            key = _retry_key(body)
-            signature = content_hash({"path": path, "body": body})
-            if prior := self.store.replay_create(key, signature):
-                return prior
-            result = self._batch_analysis(body, batch_id, for_save=True)
-            return self.store.create_batch(
-                result,
-                self._claim(body),
-                key,
-                batch_id,
-                expected_generation=_generation(body) if batch_id else None,
-                expected_active_version=_version(body.get("base_version")) if batch_id else None,
-                request_signature=signature,
-            )
-        if match := re.fullmatch(r"/api/batches/" + SAFE_ID + r"/(withdraw|void)", path):
-            batch_id, action = match[1], match[2]
-            method = self.store.withdraw_batch if action == "withdraw" else self.store.void_batch
-            return method(
-                batch_id, _generation(body), _string(body, "reason", limit=4000), _retry_key(body)
-            )
-        if match := re.fullmatch(r"/api/batches/" + SAFE_ID + r"/revisions/([0-9]+)/status", path):
-            return self.store.set_status(
-                match[1],
-                _version(int(match[2])),
-                _string(body, "status", limit=32),
-                expected_generation=_generation(body),
-            )
         raise AppError("not_found", "未找到此操作。", 404)
 
 
@@ -1378,14 +1241,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
-    def _send_file(self, path: Path, filename: str, fallback: str = "aha-evidence.zip") -> None:
+    def _send_file(self, path: Path, filename: str) -> None:
         with path.open("rb") as source:
             self._response_headers(
                 HTTPStatus.OK,
                 os.fstat(source.fileno()).st_size,
                 "application/zip",
                 {
-                    "Content-Disposition": f"attachment; filename={fallback}; "
+                    "Content-Disposition": "attachment; filename=aha-backup.aha-backup; "
                     "filename*=UTF-8''" + quote(filename)
                 },
             )
@@ -1547,15 +1410,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             if match := re.fullmatch(r"/api/backups/" + SAFE_ID + r"/download", path):
                 file_path, filename = app.backup_download(match[1])
-                self._send_file(file_path, filename, "aha-backup.aha-backup")
-                return
-            if match := re.fullmatch(
-                r"/api/batches/" + SAFE_ID + r"/revisions/([0-9]+)/download", path
-            ):
-                file_path, filename = app.store.download(match[1], _version(int(match[2])))
                 self._send_file(file_path, filename)
-            else:
-                self._json(HTTPStatus.OK, app.get(path, query))
+                return
+            self._json(HTTPStatus.OK, app.get(path, query))
         except AppError as error:
             self._error(error)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):

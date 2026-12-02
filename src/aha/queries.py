@@ -12,7 +12,6 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from . import time_ranges
-from .claims import archived_claim_lookup
 from .domain import (
     BEIJING,
     USAGE_PROJECTION_SCHEMA_VERSION,
@@ -41,20 +40,14 @@ def validate_analysis(
     store: Store,
     analysis: dict[str, Any],
     connection: sqlite3.Connection | None = None,
-    *,
-    check_claims: bool = True,
 ) -> None:
     if connection is None:
         with store.read_connection() as reader:
-            validate_analysis(store, analysis, reader, check_claims=check_claims)
+            validate_analysis(store, analysis, reader)
             return
-    actual = store.revisions(connection)
-    for field in ("data_revision", "classification_revision", "claim_revision"):
-        if field == "claim_revision" and not check_claims:
-            continue
-        if analysis.get(field) != actual[field]:
-            code = "availability_changed" if field == "claim_revision" else "analysis_expired"
-            raise AppError(code, "用量或归属已变化，请更新预览后重试。", 409)
+    revisions = store.revisions(connection)
+    if any(analysis.get(field) != version for field, version in revisions.items()):
+        raise AppError("analysis_expired", "用量或归属已变化，请更新预览后重试。", 409)
 
 
 def _filters(
@@ -76,44 +69,7 @@ def _filters(
         parameters.append("" if project == "unassigned" else project)
     if rows:
         where += f" AND {alias}.suppressed=0"
-        if analysis.get("availability_mode") == "available":
-            target = analysis.get("target_batch_id")
-            if target:
-                # Keep detail probes off peer detail claims even when dense-scope
-                # ANALYZE estimates would prefer a full claim-table scan.
-                archived = archived_claim_lookup(
-                    f"{alias}.day", f"{alias}.model", f"{alias}.pricing_model",
-                    f"{alias}.version_id", owner_filter="c.batch_id IS NOT ?",
-                )
-                where += f""" AND {alias}.usage_reason!='reconciliation'
-                    AND NOT EXISTS(SELECT 1 FROM usage_claims c
-                      WHERE c.record_key={alias}.record_key AND c.batch_id!=?)
-                    AND NOT EXISTS({archived})
-                    AND ({alias}.semantic_key IS NULL OR NOT EXISTS(SELECT 1 FROM usage_claims c
-                      WHERE c.semantic_key={alias}.semantic_key AND c.batch_id!=?))"""
-                parameters.extend([target] * 4)
-            else:
-                where += f" AND {alias}.availability_state='available'"
     return where, parameters
-
-
-def _summary(connection: sqlite3.Connection, analysis: dict[str, Any], mode: str) -> dict[str, Any]:
-    source, parameters = _statistics_source(analysis)
-    where = (
-        "s.state='available'"
-        if mode == "available"
-        else "s.state!='pending'"
-        if mode == "verified"
-        else "s.state='claimed'"
-    )
-    token_columns = ",".join(f"integer_sum(s.{key}) AS {key}" for key in TOKENS)
-    row = connection.execute(
-        f"""SELECT integer_sum(record_count) AS record_count,
-        SUM(row_count) AS detail_count,decimal_sum(total_cost_usd) AS total_cost_usd,
-        {token_columns} FROM {source} WHERE {where}""",
-        parameters,
-    ).fetchone()
-    return _finish_summary(dict(row))
 
 
 def _statistics_source(
@@ -236,16 +192,11 @@ def _trend_buckets(
 
 
 def analysis_trend(store: Store, analysis: dict[str, Any]) -> dict[str, Any]:
-    if analysis.get("target_batch_id"):
-        raise AppError("analysis_target_mismatch", "请在用量首页查看费用趋势。", 409)
     interval = time_ranges.from_analysis(analysis)
     grain, period, period_parameters, bounds = _trend_buckets(
         interval.start_date, interval.end_date
     )
     source, parameters = _statistics_source(analysis, daily=grain == "day")
-    where = "s.state='available'" if analysis["availability_mode"] == "available" else (
-        "s.state!='pending'"
-    )
     with store.read_connection() as connection:
         validate_analysis(store, analysis, connection)
         totals = {
@@ -253,7 +204,7 @@ def analysis_trend(store: Store, analysis: dict[str, Any]) -> dict[str, Any]:
                 f"""SELECT {period} AS period,decimal_sum(s.total_cost_usd) AS total_cost_usd,
                   integer_sum(s.record_count) AS record_count,
                   integer_sum(s.unpriced_count) AS unpriced_count
-                FROM {source} WHERE {where} GROUP BY period""",
+                FROM {source} WHERE s.state='available' GROUP BY period""",
                 [*period_parameters, *parameters],
             )
         }
@@ -282,7 +233,7 @@ def _summary_groups(
     return list(json.loads(encoded)) if encoded is not None else []
 
 
-def _combine_groups(groups: list[dict[str, Any]], states: set[str]) -> dict[str, Any]:
+def _verified_summary(groups: list[dict[str, Any]]) -> dict[str, Any]:
     from .decimal_sql import DecimalSum
 
     totals: dict[str, Any] = {
@@ -290,7 +241,7 @@ def _combine_groups(groups: list[dict[str, Any]], states: set[str]) -> dict[str,
     }
     cost = DecimalSum()
     for row in groups:
-        if row["state"] not in states:
+        if row["state"] != "available":
             continue
         for key in ("record_count", "unpriced_count", *TOKENS):
             totals[key] += int(row[key] or 0)
@@ -300,60 +251,14 @@ def _combine_groups(groups: list[dict[str, Any]], states: set[str]) -> dict[str,
     return _finish_summary(totals)
 
 
-def _combine_summaries(
-    first: dict[str, Any], second: dict[str, Any], *, subtract: bool = False
-) -> dict[str, Any]:
-    from .decimal_sql import DecimalSum
-
-    result: dict[str, Any] = {
-        key: int(first[key]) + (-1 if subtract else 1) * int(second[key])
-        for key in ("record_count", "detail_count", "unpriced_count", *TOKENS)
-    }
-    cost = DecimalSum()
-    cost.step(first["total_cost_usd"])
-    cost.step(("-" if subtract else "") + second["total_cost_usd"])
-    result["total_cost_usd"] = cost.finalize()
-    return _finish_summary(result)
-
-
-def _row_summary(
-    connection: sqlite3.Connection, analysis: dict[str, Any], *, state: str | None = None
-) -> dict[str, Any]:
-    where, parameters = _filters(analysis)
-    if state is not None:
-        where += " AND r.availability_state=?"
-        parameters.append(state)
-    token_columns = ",".join(f"integer_sum(r.{key}) AS {key}" for key in TOKENS)
-    row = connection.execute(
-        f"""SELECT integer_sum(request_count) AS record_count,
-        COUNT(*) AS detail_count,
-        integer_sum(CASE WHEN pricing_status='unpriced' THEN request_count ELSE '0' END)
-          AS unpriced_count,decimal_sum(total_cost_usd) AS total_cost_usd,
-        {token_columns} FROM usage_records r WHERE {where}""",
-        parameters,
-    ).fetchone()
-    return _finish_summary(dict(row))
-
-
 def _assignment_coverage(
     connection: sqlite3.Connection, analysis: dict[str, Any]
 ) -> dict[str, Any]:
     """Describe unassigned verified usage in the period, independently of its project filter."""
     unassigned = {**analysis, "project_id": "unassigned"}
-    mode = analysis["availability_mode"]
-    groups = _summary_groups(connection, unassigned)
-    summary = _combine_groups(groups, {"available"} if mode == "available"
-                              else {"available", "claimed"})
-    if analysis.get("target_batch_id"):
-        own = {**unassigned, "availability_mode": "available"}
-        summary = (
-            _row_summary(connection, own)
-            if mode == "available"
-            else _combine_summaries(summary, _row_summary(connection, own, state="pending"))
-        )
+    summary = _verified_summary(_summary_groups(connection, unassigned))
     return {
         "scope": "period",
-        "availability_mode": mode,
         "status": "incomplete" if summary["detail_count"] else "complete",
         "unassigned_detail_count": summary["detail_count"],
         "unassigned_record_count": summary["record_count"],
@@ -361,102 +266,24 @@ def _assignment_coverage(
     }
 
 
-def _excluded_groups(
-    connection: sqlite3.Connection, analysis: dict[str, Any]
-) -> list[dict[str, Any]]:
-    where, parameters = _filters(analysis, "s", rows=False)
-    groups = []
-    group_sql = f"""SELECT state,day,model,SUM(row_count) AS row_count,
-        integer_sum(record_count) AS record_count FROM daily_usage_stats s
-        WHERE {where} AND state!='available' GROUP BY day,model,state
-        ORDER BY day,model,state LIMIT 100"""
-    interval = time_ranges.from_analysis(analysis)
-    if interval.partial_days() and not analysis.get("target_batch_id"):
-        pieces = []
-        parameters = []
-        full_days = interval.full_days()
-        if full_days:
-            bounds = {**analysis, "start_date": full_days[0].isoformat(),
-                      "end_date": full_days[1].isoformat()}
-            where, values = _filters(bounds, "s", rows=False)
-            pieces.append(f"""SELECT * FROM (SELECT state,day,model,SUM(row_count) AS row_count,
-                integer_sum(record_count) AS record_count FROM daily_usage_stats s
-                WHERE {where} AND state!='available' GROUP BY day,model,state
-                ORDER BY day,model,state LIMIT 100)""")
-            parameters.extend(values)
-        for start, end, _day in interval.partial_days():
-            where = "r.event_time>=? AND r.event_time<? AND r.suppressed=0"
-            values = [start, end]
-            if analysis.get("project_id", "all") != "all":
-                where += " AND r.project_id=?"
-                values.append(
-                    "" if analysis["project_id"] == "unassigned" else analysis["project_id"]
-                )
-            pieces.append(f"""SELECT * FROM (SELECT r.availability_state AS state,r.day,r.model,
-                COUNT(*) AS row_count,integer_sum(r.request_count) AS record_count
-                FROM usage_records r WHERE {where} AND r.availability_state!='available'
-                GROUP BY r.day,r.model,r.availability_state
-                ORDER BY r.day,r.model,r.availability_state LIMIT 100)""")
-            parameters.extend(values)
-        group_sql = ("SELECT * FROM (" + " UNION ALL ".join(pieces)
-                     + ") ORDER BY day,model,state LIMIT 100")
-    if analysis.get("target_batch_id"):
-        all_where, all_parameters = _filters({**analysis, "availability_mode": "all"}, "r")
-        eligible_where, eligible_parameters = _filters(
-            {**analysis, "availability_mode": "available"}, "r"
-        )
-        group_sql = f"""SELECT r.availability_state AS state,r.day,r.model,
-            COUNT(*) AS row_count,integer_sum(r.request_count) AS record_count
-            FROM usage_records r WHERE {all_where} AND NOT ({eligible_where})
-            GROUP BY r.day,r.model,r.availability_state
-            ORDER BY r.day,r.model,r.availability_state LIMIT 100"""
-        parameters = [*all_parameters, *eligible_parameters]
-    for row in connection.execute(group_sql, parameters):
-        groups.append(
-            {
-                "reason": "reconciliation" if row["state"] == "pending" else "identity",
-                "message": "这部分用量待核对。"
-                if row["state"] == "pending"
-                else "这部分用量已被报销记录占用。",
-                "date": row["day"],
-                "model": row["model"],
-                "row_count": row["row_count"],
-                "record_count": int(row["record_count"] or 0),
-                "owners": [],
-            }
-        )
-    return groups
-
-
 def analyze(
     store: Store,
     start_date: str,
     end_date: str,
     project_id: str = "all",
-    *,
-    availability_mode: str = "available",
-    target_batch_id: str | None = None,
-    expected_generation: int | None = None,
-    expected_active_version: int | None = None,
 ) -> dict[str, Any]:
     captured = time_ranges.current_time()
     interval = time_ranges.legacy_dates(
         start_date, end_date, resolved_at=captured.isoformat(timespec="seconds")
     )
     with store.read_connection() as connection:
-        return _analyze(store, connection, interval, project_id, availability_mode,
-                        target_batch_id, expected_generation, expected_active_version)
+        return _analyze(store, connection, interval, project_id)
 
 
 def analyze_time_range(
     store: Store,
     time_range: Any,
     project_id: str = "all",
-    *,
-    availability_mode: str = "available",
-    target_batch_id: str | None = None,
-    expected_generation: int | None = None,
-    expected_active_version: int | None = None,
 ) -> dict[str, Any]:
     captured = time_ranges.current_time()
     with store.read_connection() as connection:
@@ -471,17 +298,13 @@ def analyze_time_range(
             if first and last:
                 coverage = (first[0], last[0])
         interval = time_ranges.resolve(time_range, now=captured, coverage=coverage)
-        return _analyze(store, connection, interval, project_id, availability_mode,
-                        target_batch_id, expected_generation, expected_active_version)
+        return _analyze(store, connection, interval, project_id)
 
 
 def _analyze(
     store: Store, connection: sqlite3.Connection, interval: time_ranges.TimeRange,
-    project_id: str, availability_mode: str, target_batch_id: str | None,
-    expected_generation: int | None, expected_active_version: int | None,
+    project_id: str,
 ) -> dict[str, Any]:
-    if availability_mode not in {"available", "all"}:
-        raise AppError("invalid_availability_mode", "请选择可用用量或全部用量。")
     project = connection.execute(
         "SELECT name FROM projects WHERE id=?", (project_id,)
     ).fetchone()
@@ -496,10 +319,6 @@ def _analyze(
         else "未归属"
         if project_id == "unassigned"
         else project[0],
-        "availability_mode": availability_mode,
-        "target_batch_id": target_batch_id,
-        "expected_generation": expected_generation,
-        "expected_active_version": expected_active_version,
         "timezone": "Asia/Shanghai",
         "schema_version": USAGE_PROJECTION_SCHEMA_VERSION,
         "usage_projection_schema_version": USAGE_PROJECTION_SCHEMA_VERSION,
@@ -512,51 +331,15 @@ def _analyze(
     except OverflowError:
         pass  # Preserve only the legacy max-date summary path.
     grouped = _summary_groups(connection, result)
-    matched = _combine_groups(grouped, {"available", "claimed"})
-    available = (
-        _row_summary(connection, {**result, "availability_mode": "available"})
-        if target_batch_id
-        else _combine_groups(grouped, {"available"})
-    )
-    if target_batch_id and any(row["state"] == "pending" for row in grouped):
-        # Own-claim exemption may make a globally ambiguous overlap usable
-        # in this target context. Include exactly those eligible rows in its
-        # matched basis too, so subtraction cannot invent negative exclusions.
-        matched = _combine_summaries(
-            matched, _row_summary(
-                connection, {**result, "availability_mode": "available"}, state="pending"
-            )
-        )
-    excluded = (
-        _combine_summaries(matched, available, subtract=True)
-        if target_batch_id
-        else _combine_groups(grouped, {"claimed"})
-    )
-    result["row_counts"] = {
-        "detail": sum(
-            int(row["row_count"])
-            for row in grouped
-            if availability_mode == "all" or row["state"] == "available"
-        ),
-    }
-    result["summary"] = available if availability_mode == "available" else matched
-    if target_batch_id and availability_mode == "available":
-        result["row_counts"] = {"detail": available["detail_count"]}
+    result["summary"] = _verified_summary(grouped)
+    result["row_counts"] = {"detail": sum(int(row["row_count"]) for row in grouped)}
     pending = sum(int(row["row_count"]) for row in grouped if row["state"] == "pending")
     result["pending_count"] = pending
     result["summary_complete"] = not pending
-    result["availability"] = {
-        "mode": availability_mode,
-        "claim_revision": result["claim_revision"],
-        "matched_summary": matched,
-        "available_summary": available,
-        "excluded_summary": excluded,
-        "excluded_groups": _excluded_groups(connection, result),
-    }
     result["assignment_coverage"] = _assignment_coverage(connection, result)
     result["unassigned_count"] = result["assignment_coverage"]["unassigned_record_count"]
     result["unassigned_record_count"] = result["unassigned_count"]
-    result["warnings"] = ["参考成本沿用来源保存金额，申请报销金额另填。"]
+    result["warnings"] = ["参考费用使用台账已保存的金额。"]
     if pending:
         result["warnings"].append("部分用量待核对，合计仅含已核实部分。")
     if not result["summary"]["record_count"]:
@@ -564,24 +347,16 @@ def _analyze(
     result["selection_hash"] = content_hash(
         {
             "time_range": interval.identity(),
-            **{key: result[key]
-            for key in (
-                "project_id",
-                "availability_mode",
-                "target_batch_id",
-                "expected_generation",
-                "expected_active_version",
-                "data_revision",
-                "classification_revision",
-                "claim_revision",
-            )},
+            "project_id": project_id,
+            "data_revision": result["data_revision"],
+            "classification_revision": result["classification_revision"],
         }
     )
     result["counts"] = {"detail_count": result["summary"]["detail_count"]}
     return result
 
 def _enrich_row(
-    store: Store, connection: sqlite3.Connection, row: sqlite3.Row, *, owners: bool = False
+    store: Store, connection: sqlite3.Connection, row: sqlite3.Row
 ) -> dict[str, Any]:
     result = dict(store._decode(row["payload_json"]))
     result.update(
@@ -601,7 +376,6 @@ def _enrich_row(
             "pricing_status": row["pricing_status"],
             "usage_state": row["availability_state"],
             "usage_reason": row["usage_reason"],
-            "usage_owners": [],
             "scope_key": row["scope_key"],
             "semantic_key": row["semantic_key"],
         }
@@ -614,26 +388,6 @@ def _enrich_row(
         ).fetchone()
         if basis:
             result["pricing_basis"] = basis[0]
-    if owners and row["availability_state"] != "available":
-        # UNION ALL keeps every relationship on its exact range; the outer DISTINCT
-        # retains the same bounded owner set without a dynamic-kind scope scan.
-        branches = ["SELECT batch_id,owner_version FROM usage_claims WHERE record_key=?1"]
-        parameters = [row["record_key"], row["day"], row["model"], row["pricing_model"],
-                      row["version_id"]]
-        branches.append(archived_claim_lookup("?2", "?3", "?4", "?5"))
-        if row["semantic_key"] is not None:
-            branches.append(
-                "SELECT batch_id,owner_version FROM usage_claims WHERE semantic_key=?6"
-            )
-            parameters.append(row["semantic_key"])
-        result["usage_owners"] = [
-            {"batch_id": r["batch_id"], "version": r["owner_version"]}
-            for r in connection.execute(
-                "SELECT DISTINCT batch_id,owner_version FROM ("
-                + " UNION ALL ".join(branches) + ") LIMIT 20",
-                parameters,
-            )
-        ]
     return result
 
 
@@ -658,10 +412,7 @@ def iter_analysis_rows(
     )
     while rows := cursor.fetchmany(512):
         for row in rows:
-            result = _enrich_row(store, connection, row)
-            if analysis["availability_mode"] == "available":
-                result.update(usage_state="available", usage_reason="", usage_owners=[])
-            yield result
+            yield _enrich_row(store, connection, row)
 
 
 def _cursor_decode(value: str | None, analysis: dict[str, Any], kind: str) -> dict[str, Any]:
@@ -768,10 +519,7 @@ def analysis_details(
         raw = raw[:size]
         if backwards:
             raw.reverse()
-        rows = [_enrich_row(store, connection, row, owners=True) for row in raw]
-        if analysis["availability_mode"] == "available":
-            for row in rows:
-                row.update(usage_state="available", usage_reason="", usage_owners=[])
+        rows = [_enrich_row(store, connection, row) for row in raw]
         has_previous, has_next = (more, bool(state)) if backwards else (bool(state), more)
         next_cursor = (
             _cursor_encode(analysis, kind, [raw[-1]["event_time"], raw[-1]["record_key"]], "next")
@@ -798,26 +546,13 @@ def _aggregate_sql(
 ) -> tuple[str, list[Any], list[str]]:
     backwards = bool(state and state.get("direction") == "previous")
     descending = not newest_first if backwards else newest_first
-    raw = bool(analysis.get("target_batch_id"))
-    if not raw and (kind == "models" or time_ranges.from_analysis(analysis).partial_days()):
+    if kind == "models" or time_ranges.from_analysis(analysis).partial_days():
         source, parameters = _statistics_source(analysis, daily=kind == "daily")
-        where = "state='available'" if analysis["availability_mode"] == "available" else (
-            "state!='pending'"
-        )
+        where = "s.state='available'"
     else:
-        where, parameters = _filters(analysis, "s", rows=raw)
-        if not raw:
-            where += (" AND state='available'" if analysis["availability_mode"] == "available"
-                      else " AND state!='pending'")
-        elif analysis["availability_mode"] == "all":
-            eligible, eligible_parameters = _filters(
-                {**analysis, "availability_mode": "available"}, "s"
-            )
-            where += f" AND (s.availability_state!='pending' OR ({eligible}))"
-            parameters.extend(eligible_parameters)
-        source = ("usage_records" if raw else "daily_usage_stats") + " s"
-    represented = "request_count" if raw else "record_count"
-    count = "1" if raw else "row_count"
+        source = "daily_usage_stats s"
+        where, parameters = _filters(analysis, "s", rows=False)
+        where += " AND s.state='available'"
     columns = ["day", "project_id", "model"] if kind == "daily" else ["model"]
     fields = ",".join(columns)
     if state:
@@ -829,12 +564,10 @@ def _aggregate_sql(
         where += (f" AND ({fields}){operator}(" + ",".join("?" for _ in columns) + ")")
         parameters.extend(values)
     aggregates = ",".join(f"integer_sum({key}) AS {key}" for key in TOKENS)
-    unpriced = ("CASE WHEN pricing_status='unpriced' THEN request_count ELSE '0' END"
-                if raw else "unpriced_count")
-    sql = f"""SELECT {fields},integer_sum({represented}) AS record_count,
-        SUM({count}) AS detail_count,
+    sql = f"""SELECT {fields},integer_sum(record_count) AS record_count,
+        SUM(row_count) AS detail_count,
         decimal_sum(total_cost_usd) AS total_cost_usd,
-        integer_sum({unpriced}) AS unpriced_count,{aggregates}
+        integer_sum(unpriced_count) AS unpriced_count,{aggregates}
         FROM {source} WHERE {where} GROUP BY {fields} ORDER BY """
     order = "DESC" if descending else "ASC"
     sql += ",".join(f"{column} {order}" for column in columns)
@@ -902,7 +635,7 @@ def ledger_status(store: Store) -> dict[str, Any]:
         counts = connection.execute(
             """SELECT SUM(row_count) AS n,
             SUM(CASE WHEN state='pending' THEN row_count ELSE 0 END) AS pending,
-            integer_sum(CASE WHEN state!='pending' THEN record_count ELSE '0' END) AS represented
+            integer_sum(CASE WHEN state='available' THEN record_count ELSE '0' END) AS represented
             FROM monthly_usage_stats"""
         ).fetchone()
         pending = counts["pending"] or 0

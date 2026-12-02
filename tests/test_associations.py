@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_storage_helpers import claim, detail, metadata, source_data
+from legacy_billing_fixtures import archive_usage
+from test_storage_helpers import detail, metadata, source_data
 
 from aha.domain import AppError, content_hash, record_key
 from aha.storage import Store
@@ -29,7 +30,7 @@ class AssociationTests(unittest.TestCase):
         return self.store.save_project(None, name, "", directories or [])["project"]["id"]
 
     def query(self, project: str = "all") -> dict:
-        return self.store.analyze("2026-10-01", "2026-10-31", project, availability_mode="all")
+        return self.store.analyze("2026-10-01", "2026-10-31", project)
 
     def apply(self, preview: dict, key: str = "association-test-operation") -> dict:
         return self.store.apply_associations(preview["preview_id"], "核实消费所属项目", key)
@@ -372,9 +373,7 @@ class AssociationTests(unittest.TestCase):
         project = self.project("唯一已知项目")
         original, candidate = detail("original"), detail("rebuilt", total_cost_usd="0.99")
         self.store.sync_data(source_data([original]), metadata(), trust="live")
-        selected = self.store.analyze("2026-10-01", "2026-10-31")
-        batch = self.store.create_batch(selected, claim(), "before-identity-project-transfer")
-        package, _ = self.store.download(batch["id"], batch["version"])
+        batch, (package,) = archive_usage(self.store, [record_key(original)])
         digest = hashlib.sha256(package.read_bytes()).hexdigest()
         self.store.sync_data(source_data([candidate]), metadata(), trust="live")
         self.store.assign_keys([record_key(candidate)], project)
@@ -392,7 +391,7 @@ class AssociationTests(unittest.TestCase):
         self.assertEqual(self.query(project)["summary"]["record_count"], 1)
         self.assertEqual(
             self.store._db.execute(
-                "SELECT COUNT(*) FROM usage_claims WHERE batch_id=?", (batch["id"],)
+                "SELECT COUNT(*) FROM usage_claims WHERE batch_id=?", (batch,)
             ).fetchone()[0],
             1,
         )

@@ -11,9 +11,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy_billing_fixtures import archive_usage
 from test_migrations import downgrade_to_schema_six
 from test_native_sync import LOCAL, WSL, usage
-from test_storage_helpers import claim, detail, metadata, source_data
+from test_storage_helpers import detail, metadata, source_data
 
 from aha import backup, migrations, quota_cycles
 from aha.domain import BEIJING, AppError, record_key
@@ -160,7 +161,7 @@ class QuotaCycleTests(unittest.TestCase):
         keys = self._add_records([
             ("natural-after", MONDAY * SECOND, {}),
             ("matched-a", (MONDAY + 1) * SECOND, {}),
-            ("claimed", (THURSDAY - 6) * SECOND, {"model": "model-b"}),
+            ("historically-reimbursed", (THURSDAY - 6) * SECOND, {"model": "model-b"}),
             ("same-second-old", (THURSDAY - 5) * SECOND, {"model": "model-precise"}),
             ("uncertain", (THURSDAY - 2) * SECOND, {}),
             ("exact-new-observed", THURSDAY * SECOND, {}),
@@ -173,10 +174,9 @@ class QuotaCycleTests(unittest.TestCase):
         self._add_records([("matched-a", (MONDAY + 1) * SECOND, {})], source=WSL)
         self.store.assign_keys([keys["matched-a"]], project["id"])
 
+        archive_usage(self.store, [keys["historically-reimbursed"]], status="reimbursed")
         with self.store._transaction():
             db = self.store._db
-            db.execute("UPDATE usage_records SET availability_state='claimed' WHERE record_key=?",
-                       (keys["claimed"],))
             db.execute("UPDATE usage_records SET availability_state='pending' WHERE record_key=?",
                        (keys["pending-ledger"],))
             db.executemany("INSERT INTO codex_quota_record_links VALUES(?,?,?)", [
@@ -208,7 +208,7 @@ class QuotaCycleTests(unittest.TestCase):
         second = quota_cycles.read_details(
             self.store, natural["id"], cursor=pages["next_cursor"], size=1,
         )
-        self.assertEqual(second["rows"][0]["record_key"], keys["claimed"])
+        self.assertEqual(second["rows"][0]["record_key"], keys["historically-reimbursed"])
         third = quota_cycles.read_details(
             self.store, natural["id"], cursor=second["next_cursor"], size=1,
         )
@@ -397,10 +397,7 @@ class QuotaCycleTests(unittest.TestCase):
 
     def test_real_v6_ddl_upgrades_and_restores_frozen_bundle(self) -> None:
         self._add_records([("before-schema", MONDAY * SECOND, {})])
-        batch = self.store.create_batch(
-            self.store.analyze("2026-11-23", "2026-11-23"), claim(), "before-schema-seven",
-        )
-        package, _ = self.store.download(batch["id"], batch["version"])
+        _, (package,) = archive_usage(self.store)
         digest = hashlib.sha256(package.read_bytes()).hexdigest()
         data_directory = self.store.data_dir
         self.store.close()
@@ -418,7 +415,7 @@ class QuotaCycleTests(unittest.TestCase):
         for path in (data_directory, restored):
             upgraded = Store(path)
             try:
-                bundle, _ = upgraded.download(batch["id"], batch["version"])
+                bundle = upgraded.data_dir / "packages" / package.name
                 self.assertEqual(hashlib.sha256(bundle.read_bytes()).hexdigest(), digest)
                 self.assertEqual(quota_cycles.list_cycles(upgraded)["cycles"], [])
             finally:

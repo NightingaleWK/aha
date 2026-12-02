@@ -1,8 +1,7 @@
 """Reproducible local-ledger benchmarks; never reads or writes a real CCS source.
 
-The row seeder models accumulated local facts, not one huge CCS import. Claims in
-this isolated fixture are synthetic; a separate small Store workflow verifies the
-actual sync/query/billing path before any timing is reported.
+The row seeder models accumulated local facts with a small share pending review.
+A separate Store workflow verifies sampled sync and query results.
 """
 
 from __future__ import annotations
@@ -32,7 +31,6 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from aha import __version__, decimal_sql, ledger, migrations, queries  # noqa: E402
-from aha.claims import member_from_row  # noqa: E402
 from aha.domain import (
     BEIJING,
     build_source_data,
@@ -42,7 +40,7 @@ from aha.domain import (
 )  # noqa: E402
 from aha.storage import Store  # noqa: E402
 
-FORMAT = 1
+FORMAT = 2
 HISTORY_SOURCE = "benchmark-history"
 LIVE_SOURCE = "benchmark-live"
 BASE = datetime(2021, 10, 28, tzinfo=BEIJING)
@@ -50,7 +48,6 @@ HISTORY_END = datetime(2026, 10, 1, tzinfo=BEIJING)
 END = datetime(2026, 10, 28, tzinfo=BEIJING)
 SOURCE_NAMES = {HISTORY_SOURCE: "合成历史用量", LIVE_SOURCE: "合成固定来源窗口"}
 MARKER = ".aha-ledger-benchmark.json"
-BATCH_ID = "synthetic-ownership-fixture"
 
 
 def current_rss() -> int:
@@ -277,6 +274,12 @@ def seed_database(
         result["fast_seed"] = fast
         result["deferred_secondary_indexes"] = len(indexes) if fast else 0
         result["seconds_including_index_rebuild"] = time.perf_counter() - started
+        expected = result["verified_summary_crosscheck"]
+        analysis = store.analyze(
+            BASE.date().isoformat(), (END - timedelta(days=1)).date().isoformat(),
+        )
+        assert analysis["pending_count"] == result["pending_rows"]
+        assert {key: analysis["summary"][key] for key in expected} == expected
         return result
     finally:
         for key, value in original.items():
@@ -290,7 +293,7 @@ def _seed_database(
     connection = store._db
     now = store._now()
     started = time.perf_counter()
-    revisions = claimed = pending = 0
+    revisions = pending = 0
     summary = {
         key: 0
         for key in (
@@ -352,47 +355,11 @@ def _seed_database(
             "INSERT INTO pricing VALUES(?,?)",
             ((row["model_id"], store._encode(row)) for row in price_rows()),
         )
-        fixture_analysis = {
-            "start_date": BASE.date().isoformat(),
-            "end_date": (END - timedelta(days=1)).date().isoformat(),
-            "project_id": "all",
-            "project_name": "合成占用样例",
-            "summary": {"total_cost_usd": "0"},
-        }
-        connection.execute(
-            "INSERT INTO batches VALUES(?,1,?,1,'active',1,NULL,NULL)", (BATCH_ID, now)
-        )
-        connection.execute(
-            "INSERT INTO revisions VALUES(?,1,?,'draft',?,?,?,?,?,?,?,?,?)",
-            (
-                BATCH_ID,
-                now,
-                now,
-                store._encode(fixture_analysis),
-                store._encode(
-                    {
-                        "purpose": "synthetic benchmark",
-                        "amount": None,
-                        "amount_note": "",
-                        "currency": "CNY",
-                    }
-                ),
-                "synthetic",
-                "synthetic",
-                "packages/synthetic-ownership-fixture.json",
-                "synthetic",
-                "synthetic-ownership-fixture.json",
-                "synthetic",
-            ),
-        )
-        connection.execute("UPDATE billing_sequence SET next_number=2 WHERE id=1")
     record_columns: tuple[str, ...] | None = None
     versions_batch: list[tuple[Any, ...]] = []
     records_batch: list[tuple[Any, ...]] = []
     evidence_batch: list[tuple[Any, ...]] = []
     coverage_batch: dict[str, tuple[Any, ...]] = {}
-    claims_batch: list[tuple[Any, ...]] = []
-    members_batch: list[tuple[Any, ...]] = []
     cases_batch: list[tuple[Any, ...]] = []
 
     def flush() -> None:
@@ -415,10 +382,6 @@ def _seed_database(
                 "ON CONFLICT(id) DO NOTHING",
                 coverage_batch.values(),
             )
-            connection.executemany("INSERT INTO usage_claims VALUES(?,?,?,?,?,?,?)", claims_batch)
-            connection.executemany(
-                "INSERT INTO revision_members VALUES(?,?,?,?,?,?,?,?,?)", members_batch
-            )
             connection.executemany(
                 "INSERT INTO reconciliation_cases(id,type,record_key,source_id,message,info_json) "
                 "VALUES(?,'revision',?,?,?,?)",
@@ -428,8 +391,6 @@ def _seed_database(
         records_batch.clear()
         evidence_batch.clear()
         coverage_batch.clear()
-        claims_batch.clear()
-        members_batch.clear()
         cases_batch.clear()
 
     for index in range(rows):
@@ -452,21 +413,15 @@ def _seed_database(
             (current_version, key, fingerprint, store._encode(row), now, source_id)
         )
         evidence_batch.append((current_version, source_id, "seed-" + source_id))
-        is_claimed = local_index % 10 < 3
         is_pending = local_index % 10000 == 0
         project_id = f"p{project:03d}" if project >= 0 else ""
-        project_name = f"项目 {project:03d}" if project >= 0 else "未归属"
         projection.update(
             version_id=current_version,
             project_id=project_id,
             assignment_origin="directory_rule" if project >= 0 else "unassigned",
             cwd=f"/benchmark/P{project:03d}" if project >= 0 else None,
-            availability_state="pending"
-            if is_pending
-            else "claimed"
-            if is_claimed
-            else "available",
-            usage_reason="reconciliation" if is_pending else "identity" if is_claimed else "",
+            availability_state="pending" if is_pending else "available",
+            usage_reason="reconciliation" if is_pending else "",
             suppressed=0,
             pricing_status="available",
         )
@@ -490,58 +445,7 @@ def _seed_database(
                     store._encode({"candidate_version_id": index + 1, "candidate_hash": old_hash}),
                 )
             )
-        if is_claimed:
-            claimed += 1
-            member = member_from_row(row, "detail")
-            frozen = {
-                **row,
-                "kind": "detail",
-                "record_key": key,
-                "version_id": current_version,
-                "content_fingerprint": fingerprint,
-                "date": projection["day"],
-                "time": datetime.fromtimestamp(projection["event_time"], BEIJING).isoformat(),
-                "project_id": project_id or None,
-                "project_name": project_name,
-                "assignment_origin": projection["assignment_origin"],
-                "pricing_status": "available",
-                "fresh_input_tokens": int(projection["fresh_input_tokens"]),
-                "total_tokens": int(projection["total_tokens"]),
-            }
-            member_json = store._encode(
-                {
-                    **member,
-                    "version_id": current_version,
-                    "project_id": project_id or None,
-                    "project_name": project_name,
-                    "assignment_origin": projection["assignment_origin"],
-                    "pricing_status": "available",
-                }
-            )
-            claims_batch.append(
-                (
-                    key,
-                    BATCH_ID,
-                    1,
-                    "detail",
-                    projection["scope_key"],
-                    projection["semantic_key"],
-                    member_json,
-                )
-            )
-            members_batch.append(
-                (
-                    BATCH_ID,
-                    1,
-                    key,
-                    current_version,
-                    "detail",
-                    projection["scope_key"],
-                    projection["semantic_key"],
-                    member_json,
-                    store._encode(frozen),
-                )
-            )
+        else:
             summary["record_count"] += 1
             summary["detail_count"] += 1
             for field in (
@@ -561,21 +465,18 @@ def _seed_database(
         ledger.refresh_daily(connection)
         connection.execute(
             "UPDATE settings SET value='1' "
-            "WHERE key IN ('revision','data_revision','claim_revision')"
+            "WHERE key IN ('revision','data_revision')"
         )
     connection.execute("PRAGMA optimize")
     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    elapsed = time.perf_counter() - started
+    expected = {**summary, "total_cost_usd": money.finalize()}
     return {
-        "seconds": time.perf_counter() - started,
+        "seconds": elapsed,
         "detail_rows": rows,
         "content_revisions": revisions,
-        "usage_claims": claimed,
         "pending_rows": pending,
-        "synthetic_ownership_notice": (
-            "Ownership headers/members are controlled fixtures, not generated customer evidence; "
-            "actual billing is verified separately."
-        ),
-        "claimed_summary_crosscheck": {**summary, "total_cost_usd": money.finalize()},
+        "verified_summary_crosscheck": expected,
     }
 
 
@@ -606,7 +507,6 @@ def verify_sample(store: Store, rows: int, source_window: int, seed: int) -> dic
             analysis = reference.analyze(
                 BASE.date().isoformat(),
                 (END - timedelta(days=1)).date().isoformat(),
-                availability_mode="all",
             )
             actual = {row["request_id"]: row for row in reference.iter_analysis_rows(analysis)}
             with store.read_connection() as connection:
@@ -627,30 +527,13 @@ def verify_sample(store: Store, rows: int, source_window: int, seed: int) -> dic
                     assert row["total_cost_usd"] == canonical["total_cost_usd"]
                     assert int(row["total_tokens"]) == canonical["total_tokens"]
                     assert (row["project_name"] or "未归属") == canonical["project_name"]
-            available = reference.analyze(
-                BASE.date().isoformat(), (END - timedelta(days=1)).date().isoformat()
-            )
-            saved = reference.create_batch(
-                available,
-                {"purpose": "合成链路对账", "amount": None, "amount_note": "", "currency": "CNY"},
-                "sample-billing",
-            )
-            package, _ = reference.download(saved["id"], 1)
-            assert package.is_file()
-            assert (
-                reference.analyze(
-                    BASE.date().isoformat(), (END - timedelta(days=1)).date().isoformat()
-                )["summary"]["record_count"]
-                == 0
-            )
-            reference.void_batch(saved["id"], saved["generation"], "合成验证结束", "sample-void")
-            assert reference.analyze(
-                BASE.date().isoformat(), (END - timedelta(days=1)).date().isoformat()
-            )["summary"]["record_count"] == len(expected)
+            assert analysis["summary"]["record_count"] == len(expected)
+            trend = reference.analysis_trend(analysis)
+            assert sum(point["record_count"] for point in trend["points"]) == len(expected)
             return {
                 "checked_rows": len(expected),
                 "key_hash_project_cost_tokens": "passed",
-                "actual_store_sync_query_billing_download_void": "passed",
+                "actual_store_sync_query_trend": "passed",
             }
         finally:
             reference.close()
@@ -730,71 +613,69 @@ def run_queries(store: Store, args: argparse.Namespace) -> dict[str, Any]:
     results: dict[str, Any] = {}
     with bounded_queries(store, args.query_timeout):
         for project in ("all", "p000"):
-            for mode in ("available", "all"):
-                label = project + "_" + mode
-                started = time.perf_counter()
-                analysis = store.analyze(
-                    BASE.date().isoformat(),
-                    (END - timedelta(days=1)).date().isoformat(),
-                    project,
-                    availability_mode=mode,
+            started = time.perf_counter()
+            analysis = store.analyze(
+                BASE.date().isoformat(),
+                (END - timedelta(days=1)).date().isoformat(),
+                project,
+            )
+            results[project + "_analysis_setup_ms"] = (time.perf_counter() - started) * 1000
+            with store.read_connection() as connection:
+                positions = {}
+                for label_position, proportion in (("middle", 0.5), ("deep", 0.95)):
+                    timestamp = int(
+                        BASE.timestamp() + (END.timestamp() - BASE.timestamp()) * proportion
+                    )
+                    sql = ("SELECT event_time,record_key FROM usage_records "
+                           "WHERE suppressed=0 AND event_time>=?")
+                    parameters: list[Any] = [timestamp]
+                    if project != "all":
+                        sql += " AND project_id=?"
+                        parameters.append(project)
+                    row = connection.execute(
+                        sql + " ORDER BY event_time,record_key LIMIT 1", parameters
+                    ).fetchone()
+                    positions[label_position] = (
+                        None
+                        if row is None
+                        else queries._cursor_encode(
+                            analysis, "detail", [row[0], row[1]], "next"
+                        )
+                    )
+            for position, cursor in (("first", None), *positions.items()):
+                name = project + "_" + position
+                results[name] = measure(
+                    lambda: store.analysis_details(analysis, cursor=cursor, size=50),
+                    args.warmup,
+                    args.samples,
                 )
-                results[label + "_analysis_setup_ms"] = (time.perf_counter() - started) * 1000
-                with store.read_connection() as connection:
-                    positions = {}
-                    for label_position, proportion in (("middle", 0.5), ("deep", 0.95)):
-                        timestamp = int(
-                            BASE.timestamp() + (END.timestamp() - BASE.timestamp()) * proportion
-                        )
-                        sql = "SELECT event_time,record_key FROM usage_records WHERE event_time>=?"
-                        parameters: list[Any] = [timestamp]
-                        if project != "all":
-                            sql += " AND project_id=?"
-                            parameters.append(project)
-                        if mode == "available":
-                            sql += " AND availability_state='available' AND suppressed=0"
-                        row = connection.execute(
-                            sql + " ORDER BY event_time,record_key LIMIT 1", parameters
-                        ).fetchone()
-                        positions[label_position] = (
-                            None
-                            if row is None
-                            else queries._cursor_encode(
-                                analysis, "detail", [row[0], row[1]], "next"
-                            )
-                        )
-                for position, cursor in (("first", None), *positions.items()):
-                    name = label + "_" + position
-                    results[name] = measure(
-                        lambda a=analysis, c=cursor: store.analysis_details(a, cursor=c, size=50),
-                        args.warmup,
-                        args.samples,
+                results[name]["target_p95_ms"] = 300 if args.rows <= 1000000 else 500
+                if "p95_ms" in results[name]:
+                    results[name]["target_met"] = (
+                        results[name]["p95_ms"] <= results[name]["target_p95_ms"]
                     )
-                    results[name]["target_p95_ms"] = 300 if args.rows <= 1000000 else 500
-                    if "p95_ms" in results[name]:
-                        results[name]["target_met"] = (
-                            results[name]["p95_ms"] <= results[name]["target_p95_ms"]
-                        )
-                    results[name]["explain"] = _plans(store, analysis, cursor)
-                    print(
-                        json.dumps(
-                            {
-                                "phase": "query",
-                                "name": name,
-                                "p95_ms": results[name].get("p95_ms"),
-                                "error": results[name].get("error"),
-                            }
-                        ),
-                        flush=True,
-                    )
+                results[name]["explain"] = _plans(store, analysis, cursor)
+                print(
+                    json.dumps(
+                        {
+                            "phase": "query",
+                            "name": name,
+                            "p95_ms": results[name].get("p95_ms"),
+                            "error": results[name].get("error"),
+                        }
+                    ),
+                    flush=True,
+                )
         for name, start, end, project in (
+            ("recent_14_days", "2026-10-14", "2026-10-27", "all"),
+            ("cross_month", "2026-09-15", "2026-10-14", "all"),
             ("project_month", "2025-07-01", "2025-07-31", "p000"),
             ("project_year", "2025-01-01", "2025-12-31", "p000"),
             ("all_month", "2025-07-01", "2025-07-31", "all"),
             ("all_year", "2025-01-01", "2025-12-31", "all"),
         ):
             results[name] = measure(
-                lambda a=start, b=end, p=project: store.analyze(a, b, p), args.warmup, args.samples
+                lambda: store.analyze(start, end, project), args.warmup, args.samples
             )
             results[name]["target_p95_ms"] = 1000
             if "p95_ms" in results[name]:
@@ -929,77 +810,6 @@ def incremental_sync(
     }
 
 
-def export_selection(store: Store, minimum_rows: int) -> dict[str, Any]:
-    count = 0
-    last_day = None
-    with store.read_connection() as connection:
-        for row in connection.execute(
-            "SELECT day,SUM(row_count) AS n FROM daily_usage_stats "
-            "WHERE state='available' AND kind='detail' GROUP BY day ORDER BY day"
-        ):
-            count += row["n"]
-            last_day = row["day"]
-            if count >= minimum_rows:
-                break
-    if last_day is None or count < minimum_rows:
-        return {
-            "skipped": "not enough available facts",
-            "requested_minimum_rows": minimum_rows,
-            "available_rows": count,
-        }
-    analysis = store.analyze(BASE.date().isoformat(), last_day)
-    actual_count = analysis["summary"]["record_count"]
-    assert actual_count == count
-    print(json.dumps({"phase": "export_start", "members": actual_count}), flush=True)
-    started = time.perf_counter()
-    with PeakMemory() as memory:
-        saved = store.create_batch(
-            analysis,
-            {"purpose": "合成导出基准", "amount": None, "amount_note": "", "currency": "CNY"},
-            "benchmark-export-" + str(time.time_ns()),
-        )
-        package, _ = store.download(saved["id"], saved["version"])
-        byte_count = 0
-        digest = __import__("hashlib").sha256()
-        with package.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                digest.update(block)
-                byte_count += len(block)
-        assert digest.hexdigest() == saved["sha256"]
-    elapsed = time.perf_counter() - started
-    usage = memory.result()
-    print(
-        json.dumps({"phase": "export_verified", "members": saved["member_count"],
-                    "seconds": elapsed, "package_bytes": byte_count, **usage}),
-        flush=True,
-    )
-    # Keep the evidence for size inspection, but return ownership to the baseline.
-    release_started = time.perf_counter()
-    store.void_batch(
-        saved["id"],
-        saved["generation"],
-        "合成基准结束",
-        "benchmark-export-void-" + str(time.time_ns()),
-    )
-    print(
-        json.dumps({"phase": "export_claims_released", "members": saved["member_count"],
-                    "seconds": time.perf_counter() - release_started}),
-        flush=True,
-    )
-    return {
-        "requested_minimum_rows": minimum_rows,
-        "actual_member_count": saved["member_count"],
-        "actual_record_count": actual_count,
-        "seconds": elapsed,
-        "package_bytes": byte_count,
-        "sha256_verified": True,
-        "selection": {"start_date": analysis["start_date"], "end_date": last_day},
-        "target_extra_rss_bytes": 128 * 1024 * 1024,
-        "target_met": usage["extra_peak_rss_bytes"] <= 128 * 1024 * 1024,
-        **usage,
-    }
-
-
 def machine_info(directory: Path) -> dict[str, Any]:
     cpu = platform.processor()
     if not cpu and Path("/proc/cpuinfo").is_file():
@@ -1060,7 +870,6 @@ def main() -> None:
     parser.add_argument("--sync-samples", type=int, default=0)
     parser.add_argument("--sync-added", type=int, default=0)
     parser.add_argument("--sync-revised", type=int, default=0)
-    parser.add_argument("--export-rows", type=int, action="append", default=[])
     parser.add_argument("--cold-probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.refresh_derived and not args.query_only:
@@ -1073,14 +882,14 @@ def main() -> None:
         or args.sync_samples < 0
         or args.sync_added < 0
         or not 0 <= args.sync_revised <= source_window
-        or any(count <= 0 for count in args.export_rows)
     ):
-        parser.error("source window/export rows must be positive; sync counts must be valid")
+        parser.error("source window must be positive and sync counts must be valid")
     marker = args.data_dir / MARKER
     existing: dict[str, Any] = {}
     if args.cold_probe:
-        if not marker.is_file() or not json.loads(marker.read_text()).get("completed"):
-            parser.error("cold probes require a completed isolated benchmark marker")
+        saved = json.loads(marker.read_text()) if marker.is_file() else {}
+        if saved.get("format") != FORMAT or not saved.get("completed"):
+            parser.error("cold probes require a current completed isolated benchmark marker")
         started = time.perf_counter()
         store = Store(args.data_dir)
         try:
@@ -1136,7 +945,6 @@ def main() -> None:
             "models": 20,
             "project_zero_fraction": 0.5,
             "revisions_fraction": 0.01,
-            "claims_fraction": 0.3,
             "pending_fraction": 0.0001,
             "model_assignment": "project0 varies by index; other projects map to model modulo20",
         },
@@ -1146,7 +954,6 @@ def main() -> None:
             refresh_started = time.perf_counter()
             with store._transaction():
                 migrations.initialize_monthly(store._db)
-                migrations.initialize_source_observations(store._db)
                 migrations.initialize_query_indexes(store._db)
                 ledger.refresh_monthly(store._db)
             result["derived_projection_refresh_seconds"] = time.perf_counter() - refresh_started
@@ -1222,13 +1029,6 @@ def main() -> None:
                 )
                 state["incremental"] = mutation
                 marker.write_text(json.dumps(state), encoding="utf-8")
-        result["exports"] = []
-        for count in args.export_rows:
-            result["exports"].append(export_selection(store, count))
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(
-                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
         result["storage"] = {
             path.name: path.stat().st_size for path in args.data_dir.iterdir() if path.is_file()
         }

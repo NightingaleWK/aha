@@ -2,7 +2,7 @@
 
 ## 1. 范围与触发
 
-修改来源身份、核对、目录依据、备份和恢复时阅读。schema 7 支持正式 schema 3 至 6 完整备份的严格校验和新目录升级。
+修改来源身份、核对、目录依据、备份和恢复时阅读。schema 8 支持正式 schema 3 至 7 完整备份的严格校验和新目录升级。
 
 ## 2. 签名与所有者
 
@@ -39,12 +39,12 @@ HTTP使用既有Cookie/Host/Origin/CSRF边界：
 ### 完整恢复包
 
 - ZIP容器，`manifest.json`的format=`aha-full-backup`、format_version=1；记录application_version、store_schema_version、created_at、files的path/size/sha256及排除项。
-- SQLite backup API从一致读事务复制已提交WAL，释放源后打包；全部revisions引用的ZIP（含历史/作废版）按原hash保留，objects逐文件保全。项目/归属/报销/占用/核对在DB中完整保留。
+- SQLite backup API从一致读事务复制已提交WAL，释放源后打包；全部revisions引用的ZIP（含历史/作废版）按原hash保留，objects逐文件保全。项目、归属、核对及退役的报销记录完整保留。
 - 不直接拷贝活动主库，不备份runtime凭证/锁/temporary/嵌套backups/旧restore marker/机器身份。未知资料文件明确阻断，不静默丢弃。生成与恢复默认最多4GiB归档、16GiB展开、100000成员；manifest/中央目录也有独立上限，传输不走128MiB SQL base64协议。
-- 恢复按 manifest 标记的 schema 3 至 7 校验生产 DDL、quick_check、外键、原包引用和 SHA。清单与数据库版本一致。文件路径、成员和限额使用既有安全验证。
+- 恢复按 manifest 标记的 schema 3 至 8 校验生产 DDL、quick_check、外键、原包引用和 SHA。清单与数据库版本一致。文件路径、成员和限额使用既有安全验证。
 - 目标必须尚不存在，且不嵌套源/当前资料目录；独占staging验证后按平台noreplace原子落位，失败清理只限本次staging。当前库始终不在线替换。
-- restore-info.json 保存 format_version、restore_id、restored_at 和 archive_sha256。旧库在独立 staging 迁移，恢复清理旧物理游标和未完成的暂存记录。冻结包从原文件读取。
-- 完整备份为私有资料，与费用分享包不同。恢复目录与默认目录独立；再次双击默认EXE仍打开默认目录，结果需提供再次打开恢复目录的方式。
+- restore-info.json 保存 format_version、restore_id、restored_at 和 archive_sha256。旧库在独立 staging 迁移，恢复清理旧物理游标和未完成的暂存记录。恢复校验全部旧报销 ZIP 的原 SHA256。
+- 完整备份含台账和历史原包，属于私有资料。恢复目录与默认目录独立；再次双击默认EXE仍打开默认目录，结果需提供再次打开恢复目录的方式。
 
 ## 4. 验证与错误矩阵
 
@@ -59,19 +59,19 @@ HTTP使用既有Cookie/Host/Origin/CSRF边界：
 | 取消、空间失败或超时 | backup_cancelled / backup_failed / backup_timeout；当前库可用，恢复暂存无法清理时明确restore_cleanup_failed |
 | 应用退出 | 在同一应用锁内关闭新任务分配并取消有限transfer，等待worker/响应结束、清应用独占上传与临时归档，再释放Store/运行锁 |
 
-公开错误不能包含原始SQL、凭据、路径traceback；本机界面为帮助选择明确展示资料/恢复位置，但不把它们加入费用分享材料。
+公开错误不能包含原始SQL、凭据、路径traceback；本机界面显示资料和还原位置。
 
 ## 5. 正常、基础与错误场景
 
 - 正常：旧台账完整保留，新电脑明确绑定后补入新key；重复同步不增加，旧cwd和原包保持。
 - 新机 Codex 来源暂未确认或不可用时，仍可查询台账中已保存的逐笔明细。
-- 错误：把同路径当同设备、确认来源当全部修订同意、找不到旧日志就清cwd、只备DB不备原包、在线替换当前库、把两份复制账本当自动协调报销。
+- 错误：把同路径当同设备、确认来源当全部修订同意、找不到旧日志就清cwd、只备DB不备原包、在线替换当前库。
 
 ## 6. 必需测试
 
-- test_device_continuity、test_storage 和 test_sync_timeout 覆盖换机绑定、来源缩水、旧身份去重、原报销占用、目录依据和同步租约。
-- test_backup/test_backup_cli：WAL一致、多版本/作废原包、历史归属/核对/占用、running恢复、DDL索引约束、缺包/哈希/穿越/链接/限额、取消/中断/磁盘失败、发布竞争且目标不覆盖。
-- test_http_backup/test_http/web_state：鉴权、分块/offset、取消/断连遗留清理、退出、绑定门禁、全历史只读、核对后原意图重查、迟到成功/失败不污染新状态。
+- test_device_continuity、test_storage 和 test_sync_timeout 覆盖换机绑定、来源缩水、旧身份去重、当前统计、目录依据和同步租约。
+- test_backup/test_backup_cli：WAL一致、多版本/作废原包、历史归属、核对及报销原始记录、running恢复、DDL索引约束、缺包/哈希/穿越/链接/限额、取消/中断/磁盘失败、发布竞争且目标不覆盖。
+- test_http_backup/test_http/web_state：鉴权、分块/offset、取消/断连遗留清理、退出、绑定门禁、全历史统计、核对后原意图重查、迟到成功/失败不污染新状态。
 - 原生 Directory、OneFile 和浏览器验证真实资料副本。真实台账升级前先验证独立恢复路径、逐笔事实、项目和原包。
 
 ## 7. 错误与正确做法

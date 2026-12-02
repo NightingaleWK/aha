@@ -13,9 +13,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy_billing_fixtures import archive_usage
 from native_usage_fixtures import write_rollout
 from test_sources import history_projection
-from test_storage_helpers import claim, detail, metadata, rollup, source_data
+from test_storage_helpers import detail, metadata, rollup, source_data
 
 from aha.codex_sessions import CodexSource
 from aha.domain import AppError, record_key
@@ -37,8 +38,8 @@ class LedgerStorageTests(unittest.TestCase):
         self.store.close()
         self.temporary.cleanup()
 
-    def query(self, mode: str = "available") -> dict:
-        return self.store.analyze("2026-10-01", "2026-10-31", availability_mode=mode)
+    def query(self) -> dict:
+        return self.store.analyze("2026-10-01", "2026-10-31")
 
     def test_repeated_sync_has_one_fact_one_content_and_stable_revision(self) -> None:
         first = self.store.sync_data(source_data(), metadata(), trust="live")
@@ -59,8 +60,7 @@ class LedgerStorageTests(unittest.TestCase):
         self.assertEqual(first["source_schema_version"], 23)
         project = self.store.save_project(None, "兼容验证项目", "", ["/work/compat"])["project"]
         self.store.assign_keys([record_key(detail())], project["id"])
-        batch = self.store.create_batch(self.query(), claim(), "before-source-upgrade")
-        package, _ = self.store.download(batch["id"], batch["version"])
+        _, (package,) = archive_usage(self.store)
         package_sha = hashlib.sha256(package.read_bytes()).hexdigest()
         with self.store.read_connection() as db:
             before = tuple(db.execute(
@@ -75,7 +75,7 @@ class LedgerStorageTests(unittest.TestCase):
                 self.assertEqual(upgraded["new_count"], 0)
                 self.assertEqual(upgraded["revised_count"], 0)
                 self.assertEqual(upgraded["unchanged_count"], 1)
-                self.assertEqual(self.query()["summary"]["record_count"], 0)
+                self.assertEqual(self.query()["summary"]["record_count"], 1)
         with self.store.read_connection() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM usage_records").fetchone()[0], 1)
@@ -83,8 +83,7 @@ class LedgerStorageTests(unittest.TestCase):
             self.assertEqual(tuple(db.execute(
                 "SELECT record_key,content_hash,project_id,assignment_origin FROM usage_records"
             ).fetchone()), before)
-        original, _ = self.store.download(batch["id"], batch["version"])
-        self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(), package_sha)
+        self.assertEqual(hashlib.sha256(package.read_bytes()).hexdigest(), package_sha)
         self.store.close()
         self.store = Store(self.root)
         self.assertEqual(self.store.sync_status(upgraded["id"])["source_schema_version"], 27)
@@ -297,7 +296,7 @@ class LedgerStorageTests(unittest.TestCase):
         self.assertEqual(self.store.list_reconciliations(), [])
         self.assertEqual(self.store.revisions(), before)
 
-    def test_alias_cost_revision_keeps_canonical_identity_and_can_be_frozen(self) -> None:
+    def test_alias_cost_revision_keeps_canonical_identity(self) -> None:
         self.store.sync_data(source_data(), trust="live")
         rebuilt = source_data([detail("rebuilt-key")])
         rebuilt["source"]["name"] = "another.sql"
@@ -316,9 +315,6 @@ class LedgerStorageTests(unittest.TestCase):
         row = self.store.analysis_details(analysis)["rows"][0]
         self.assertEqual(row["request_id"], "rebuilt-key")
         self.assertEqual(row["record_key"], record_key(detail()))
-        saved = self.store.create_batch(analysis, claim(), "alias-corrected")
-        self.assertEqual(saved["version"], 1)
-        self.assertEqual(self.query()["summary"]["record_count"], 0)
         self.assertEqual(self.store.canonical_record_key(record_key(detail("rebuilt-key"))),
                          record_key(detail()))
 
@@ -482,8 +478,7 @@ class LedgerStorageTests(unittest.TestCase):
 
     def test_same_source_backup_rebuild_alias_revision_keeps_original_claim(self) -> None:
         self.store.sync_data(source_data(), source_id="same-source", trust="live")
-        saved = self.store.create_batch(self.query(), claim(), "before-rebuild")
-        path, _ = self.store.download(saved["id"], 1)
+        _, (path,) = archive_usage(self.store)
         original = path.read_bytes()
         rebuilt = source_data([detail("backup-rebuilt")])
         self.store.sync_data(rebuilt, source_id="same-source", trust="backup")
@@ -494,10 +489,9 @@ class LedgerStorageTests(unittest.TestCase):
         revision = self.store.list_reconciliations()[0]
         self.assertEqual(revision["type"], "revision")
         self.store.resolve_reconciliation(revision["id"], "candidate", "确认补价")
-        self.assertEqual(self.query()["summary"]["record_count"], 0)
-        self.assertEqual(self.query("all")["summary"]["record_count"], 1)
-        self.assertEqual(self.query("all")["summary"]["total_cost_usd"], "3.000000001")
-        self.assertEqual(self.store.download(saved["id"], 1)[0].read_bytes(), original)
+        self.assertEqual(self.query()["summary"]["record_count"], 1)
+        self.assertEqual(self.query()["summary"]["total_cost_usd"], "3.000000001")
+        self.assertEqual(path.read_bytes(), original)
 
     def test_failed_or_cancelled_rebuild_does_not_publish_identity_candidates(self) -> None:
         self.store.sync_data(source_data(), source_id="same-live", trust="live")
@@ -517,8 +511,7 @@ class LedgerStorageTests(unittest.TestCase):
 
     def test_alias_revision_keeps_original_claim_and_package(self) -> None:
         self.store.sync_data(source_data(), trust="live")
-        saved = self.store.create_batch(self.query(), claim(), "original")
-        package, _ = self.store.download(saved["batch_id"], saved["version"])
+        _, (package,) = archive_usage(self.store)
         original_package = package.read_bytes()
         rebuilt = source_data([detail("rebuilt-key", total_cost_usd="3")])
         rebuilt["source"]["name"] = "another.sql"
@@ -527,13 +520,12 @@ class LedgerStorageTests(unittest.TestCase):
         self.store.resolve_reconciliation(identity["id"], "same", "同一消费重建")
         revision = next(c for c in self.store.list_reconciliations() if c["type"] == "revision")
         self.store.resolve_reconciliation(revision["id"], "candidate", "确认修订费用")
-        self.assertEqual(self.query()["summary"]["record_count"], 0)
-        self.assertEqual(self.query("all")["summary"]["total_cost_usd"], "3")
+        self.assertEqual(self.query()["summary"]["record_count"], 1)
+        self.assertEqual(self.query()["summary"]["total_cost_usd"], "3")
         with self.store.read_connection() as db:
             keys = [r[0] for r in db.execute("SELECT record_key FROM usage_claims")]
         self.assertEqual(keys, [record_key(detail())])
-        retained_package = self.store.download(saved["batch_id"], 1)[0].read_bytes()
-        self.assertEqual(retained_package, original_package)
+        self.assertEqual(package.read_bytes(), original_package)
 
     def test_changed_source_observation_invalidates_old_case_generation(self) -> None:
         original = [detail(str(i), created_at=1792947600 + i) for i in range(4)]

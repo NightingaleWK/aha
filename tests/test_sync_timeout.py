@@ -13,8 +13,9 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy_billing_fixtures import archive_usage
 from test_native_sync import usage
-from test_storage_helpers import claim, detail, source_data
+from test_storage_helpers import detail, source_data
 
 from aha import sync
 from aha.codex_sessions import CodexSource
@@ -32,9 +33,7 @@ class NativeStagingTests(unittest.TestCase):
         self.source = CodexSource("windows", str(self.root / "synthetic-codex"))
         self.enterContext(patch("aha.native_sync.scan_source", side_effect=self.scan_source))
         self.store.sync_data(source_data(), trust="live")
-        analysis = self.store.analyze("2026-10-01", "2026-10-31")
-        batch = self.store.create_batch(analysis, claim(), "snapshot-existing-package")
-        self.package, _ = self.store.download(batch["id"], batch["version"])
+        _, (self.package,) = archive_usage(self.store)
         self.package_sha = hashlib.sha256(self.package.read_bytes()).hexdigest()
         self.before = self.store.ledger_status()
 

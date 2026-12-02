@@ -91,7 +91,7 @@ def _launch(data_dir: Path, port: int, *, no_browser: bool, no_tray: bool) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="aha · 本机 Codex 用量与费用证据")
-    parser.add_argument("--data-dir", type=Path, default=None, help="aha 台账和报销资料目录")
+    parser.add_argument("--data-dir", type=Path, default=None, help="aha 用量资料目录")
     parser.add_argument("--port", type=int, default=0, help="本机端口，0 表示自动选择")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     parser.add_argument(

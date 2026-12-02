@@ -1,0 +1,6 @@
+{"file":".trellis/spec/guides/code-reuse-thinking-guide.md","reason":"复用现有查询、身份与归属判断"}
+{"file":".trellis/spec/backend/codex-native-source-contract.md","reason":"原生同步身份、来源及精确计价边界"}
+{"file":".trellis/spec/backend/codex-quota-cycles-contract.md","reason":"周期边界、快照与待核对用量"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"复用未找到、过时请求和事务失败约定"}
+{"file":".trellis/spec/frontend/type-safety.md","reason":"核对服务端载荷、精确金额和显示语义"}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"精简页面时保持日期筛选、键盘和焦点行为"}

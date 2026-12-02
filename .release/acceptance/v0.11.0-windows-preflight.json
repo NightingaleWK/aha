@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "source_sha": "5f27c829e68e2f4b8ce51a7657ba793e628a7896",
+  "artifact_sha256": "bdf897ce73b18370f6c5ca17a54508469674af5ece88bbef3576ec1863cbb99a",
+  "runtime_sha256": "2d64ab084e0aa6c3d8ffab874ef7a08fd35b4fbf452dc1353e89d06dc7ea8642",
+  "completed_at": "2026-12-02T08:32:18+08:00",
+  "fingerprints": {
+    "full": "b5f2d770ae3d438265eebb3bebb17f0c4b36105f48172c7806369cc016c79522",
+    "tray": "233479499133bf68156a65c77471a417641deb673b8bdd7e02ce77564c87d337",
+    "materials": "9bc6fa749b64c9f20e01b00199ddf2527b06d93677c5361f0f0334ff721e30b2",
+    "recipe": "696869fd0ff5aab1d37dae4119de1fadcdf652ca6a46185bcebd8de2bde44b94"
+  },
+  "checks": [
+    "directory",
+    "onefile",
+    "browser",
+    "tray",
+    "excel",
+    "print"
+  ],
+  "evidence": [
+    {
+      "scope": "directory",
+      "sha256": "f0a6ce9a746a2ad3d4da8e4d29fbba754ed86c06de3b61b206a15dc4306c356f",
+      "description": "GitHub 预检目录版经本机 Windows x64 原生验证。统计、HTTP、完整备份及 schema 7 还原通过，三个旧 ZIP SHA256 保持一致。"
+    },
+    {
+      "scope": "onefile",
+      "sha256": "dd4a9ae0c54195bbc243e4b5f9c28a41938020928e6932b17e91d064b083b8f1",
+      "description": "GitHub 预检单文件经本机 Windows x64 独立验证。同步、项目统计、完整备份、旧库还原、来源重绑、重开及退出通过。"
+    },
+    {
+      "scope": "browser",
+      "sha256": "70d66aa4a6ec84fa5d39497ca15198d69a4c5fd6342f7e231c7bc510a73b7c30",
+      "description": "Windows Chrome 158.0.8127.89 从预检单文件启动，核对精确统计、项目查询、三份历史 ZIP 的备份下载以及窄屏和退出。"
+    },
+    {
+      "scope": "tray",
+      "sha256": "3af6cd8e2afed57bbe780cb9d043c51e825131a601260ddc403a4a036b9e518f",
+      "description": "维护者在相同预检单文件上实点托盘双击重开、右键打开、右键退出均正常。复核独立验收实例已退出。"
+    },
+    {
+      "scope": "excel",
+      "sha256": "ef687cc4c176f91c00e0624812a3e6f699828f89ac453bde57eff0d94e5aa98c",
+      "description": "Excel 16.0 打开从旧库恢复的逐笔和每日 CSV，分别验证含表头的 4 行 23 列及 2 行 13 列。"
+    },
+    {
+      "scope": "print",
+      "sha256": "70d66aa4a6ec84fa5d39497ca15198d69a4c5fd6342f7e231c7bc510a73b7c30",
+      "description": "Windows Chrome 将恢复后的旧 HTML 费用说明打印为 A4 PDF，复核参考费用及 594.96×841.92 pt 实际尺寸。"
+    }
+  ]
+}

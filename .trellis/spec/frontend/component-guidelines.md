@@ -32,7 +32,7 @@ if (text !== undefined && text !== null) item.textContent = String(text);
 
 ## 共享表单和时间面板
 
-`AhaForms.mount(root)` 增强原生 select；原 select 的 value/options/disabled 仍是业务唯一来源，不能另建隐藏的项目状态。`data-searchable="true"` 提供项目搜索，`data-control="segmented"` 提供可用/全部并排选择。业务代码直接回填 value 后调用 `AhaForms.sync(root)`；动态 option 变更同样同步。移除动态核对卡片前调用 `AhaForms.destroy(root)`，终止事件和观察器。
+`AhaForms.mount(root)` 增强原生 select；原 select 的 value/options/disabled 仍是业务唯一来源，不能另建隐藏的项目状态。`data-searchable="true"` 提供项目搜索。业务代码直接回填 value 后调用 `AhaForms.sync(root)`；动态 option 变更同样同步。移除动态核对卡片前调用 `AhaForms.destroy(root)`，终止事件和观察器。
 
 ```javascript
 select.replaceChildren(...options);

@@ -2,24 +2,21 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import json
+import shutil
 import tempfile
 import unittest
 import zipfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from billing_fixtures import frozen_analysis
 from test_storage_helpers import claim, detail, metadata, rollup, source_data
 
 from aha import time_ranges
-from aha.claims import member_from_row, scope_key, semantic_key
 from aha.decimal_sql import DecimalSum
 from aha.domain import AppError, canonical_bytes, content_hash
 from aha.queries import _cursor_encode, _filters, _statistics_source
@@ -158,7 +155,7 @@ class PreciseLedgerTests(unittest.TestCase):
                       "cache_creation_tokens", "total_tokens"):
             self.assertEqual(sum(row[field] for row in rows), expected[field], field)
 
-    def test_inclusive_end_minute_and_three_views_freeze_same_exact_members(self) -> None:
+    def test_inclusive_end_minute_and_three_views_select_same_exact_members(self) -> None:
         rows = [precise_detail(key, when, total_cost_usd=amount, input_token_semantics=2,
                                input_tokens=2**63 - 1)
                 for key, when, amount in (
@@ -175,21 +172,6 @@ class PreciseLedgerTests(unittest.TestCase):
         self.assertEqual(result["unassigned_count"], 2)
         for kind in ("daily", "models"):
             self.assert_totals(result["summary"], self.all_rows(result, kind))
-        saved = self.store.create_batch(result, claim(), "precise-evidence")
-        with zipfile.ZipFile(self.store.download(saved["id"], 1)[0]) as package:
-            manifest = json.loads(package.read("导出信息.json"))
-            self.assertEqual(manifest["manifest_version"], 5)
-            self.assertEqual(manifest["selection"]["time_range"], result["time_range"])
-            self.assertTrue(manifest["summary_complete"])
-            self.assertEqual(manifest["summary"], result["summary"])
-            self.assertEqual({m["created_at"] for m in manifest["members"]},
-                             {timestamp("2026-10-26T10:00:00"), timestamp("2026-10-26T11:00:59")})
-            exported = list(csv.DictReader(io.StringIO(package.read("使用明细.csv")
-                                                       .decode("utf-8-sig"))))
-            self.assertEqual({r["request_id"] for r in exported}, {"start", "end"})
-            report = package.read("费用说明.html").decode()
-            self.assertIn("2026-10-26 10:00:00", report)
-            self.assertIn("2026-10-26 11:00:59", report)
 
     def test_full_month_and_both_partial_days_have_disjoint_detail_stats(self) -> None:
         rows = [precise_detail(str(index), day + "T12:00:00", model="detail-model",
@@ -223,21 +205,8 @@ class PreciseLedgerTests(unittest.TestCase):
                 "EXPLAIN QUERY PLAN SELECT * FROM " + source, parameters)]
         self.assertTrue(any("monthly_usage_stats" in row and "SEARCH" in row for row in plan))
         self.assertTrue(any("usage_time" in row and "SEARCH" in row for row in plan))
-        saved = self.store.create_batch(result, claim(), "partial-month")
-        with zipfile.ZipFile(self.store.download(saved["id"], 1)[0]) as package:
-            manifest = json.loads(package.read("导出信息.json"))
-            self.assertNotIn("time_coverage", manifest)
-            self.assertTrue(manifest["summary_complete"])
-            self.assertEqual(len(manifest["members"]), 5)
-            daily = list(csv.DictReader(io.StringIO(package.read("每日汇总.csv")
-                                                    .decode("utf-8-sig"))))
-            amount = DecimalSum()
-            for row in daily:
-                amount.step(row["total_cost_usd"])
-            self.assertEqual(amount.finalize(), result["summary"]["total_cost_usd"])
-            self.assertNotIn("历史日汇总", package.read("费用说明.html").decode())
 
-    def test_legacy_aggregate_input_leaves_empty_ranges_unavailable_for_saving(self) -> None:
+    def test_legacy_aggregate_input_leaves_empty_ranges(self) -> None:
         self.store.sync_data(source_data([], [rollup(date="2026-10-26")]), trust="live")
         result = self.store.analyze_time_range(custom("2026-10-26T10:00", "2026-10-26T11:00"))
         self.assertEqual(result["summary"]["record_count"], 0)
@@ -245,23 +214,15 @@ class PreciseLedgerTests(unittest.TestCase):
         self.assertTrue(result["summary_complete"])
         self.assertNotIn("time_coverage", result)
         self.assertEqual(result["pending_count"], 0)
-        self.assertEqual(result["availability"]["excluded_summary"]["total_cost_usd"], "0")
-        self.assertEqual(result["availability"]["excluded_groups"], [])
         for kind in ("detail", "daily", "models"):
             self.assertEqual(self.all_rows(result, kind), [])
         self.assertEqual(self.store.analysis_trend(result), {"grain": "day", "points": [{
             "start_date": "2026-10-26", "end_date": "2026-10-26", "total_cost_usd": "0",
             "record_count": 0, "unpriced_count": 0,
         }]})
-        with self.assertRaises(AppError) as failure:
-            self.store.create_batch(result, claim(), "empty-partial")
-        self.assertEqual(failure.exception.code, "empty_usage")
         whole = self.store.analyze_time_range(custom("2026-10-26T00:00", "2026-10-26T23:59"))
         self.assertTrue(whole["summary_complete"])
         self.assertEqual(whole["summary"]["record_count"], 0)
-        with self.assertRaises(AppError) as failure:
-            self.store.create_batch(whole, claim(), "empty-whole-day")
-        self.assertEqual(failure.exception.code, "empty_usage")
 
     def test_pending_counts_are_scoped_by_project_and_resolved_minute(self) -> None:
         self.store.sync_data(source_data(), trust="live")
@@ -269,7 +230,7 @@ class PreciseLedgerTests(unittest.TestCase):
         edited["source"]["name"] = "other.sql"
         self.store.sync_data(edited)
         selected = custom("2026-10-26T01:00", "2026-10-26T01:00")
-        pending = self.store.analyze_time_range(selected, availability_mode="all")
+        pending = self.store.analyze_time_range(selected)
         self.assertEqual(pending["pending_count"], 1)  # Only the actual minute's detail.
         self.assertFalse(pending["summary_complete"])
         self.assertEqual(pending["summary"]["record_count"], 0)
@@ -285,7 +246,7 @@ class PreciseLedgerTests(unittest.TestCase):
         self.assertEqual(resolved["pending_count"], 0)
         self.assertEqual(resolved["summary"]["record_count"], 1)
 
-    def test_daily_trend_and_scoped_cursors_cover_group_pages_without_narrowing_save(self) -> None:
+    def test_daily_trend_and_scoped_cursors_cover_group_pages(self) -> None:
         event = timestamp("2026-10-26T10:00:00")
         rows = [
             detail(str(index), created_at=event + index, model=f"model-{index:02d}",
@@ -327,11 +288,6 @@ class PreciseLedgerTests(unittest.TestCase):
                 )
             self.assertEqual(failure.exception.code, "invalid_cursor")
 
-        saved = self.store.create_batch(result, claim(), "full-trend-preview")
-        with zipfile.ZipFile(self.store.download(saved["id"], 1)[0]) as package:
-            manifest = json.loads(package.read("导出信息.json"))
-        self.assertEqual(manifest["summary"], result["summary"])
-        self.assertEqual(len(manifest["members"]), 61)
 
     def test_trend_coalesces_long_ranges_and_distinguishes_empty_and_zero_cost(self) -> None:
         self.store.sync_data(source_data([
@@ -349,7 +305,7 @@ class PreciseLedgerTests(unittest.TestCase):
         self.assertEqual((last["record_count"], last["total_cost_usd"]), (1, "0"))
         self.assertTrue(all(point["record_count"] == 0 for point in trend["points"][1:-1]))
 
-    def test_follow_preview_is_resolved_once_save_does_not_call_clock(self) -> None:
+    def test_follow_preview_is_resolved_once_and_details_do_not_call_clock(self) -> None:
         self.store.sync_data(source_data([
             precise_detail("now", "2026-10-26T10:00:00"),
             precise_detail("next", "2026-10-26T10:00:01"),
@@ -360,14 +316,13 @@ class PreciseLedgerTests(unittest.TestCase):
             analysis = self.store.analyze_time_range(intent)
         self.assertEqual(clock.call_count, 1)
         self.assertEqual(analysis["time_range"]["end_before"], "2026-10-26T10:00:01+08:00")
-        with patch("aha.time_ranges.current_time", side_effect=AssertionError("save read clock")):
-            saved = self.store.create_batch(analysis, claim(), "fixed-preview")
-        with zipfile.ZipFile(self.store.download(saved["id"], 1)[0]) as package:
-            manifest = json.loads(package.read("导出信息.json"))
-            self.assertEqual(manifest["selection"]["time_range"], analysis["time_range"])
-            self.assertEqual(len(manifest["members"]), 1)
+        with patch(
+            "aha.time_ranges.current_time", side_effect=AssertionError("details read clock")
+        ):
+            rows = self.store.analysis_details(analysis)["rows"]
+        self.assertEqual([row["request_id"] for row in rows], ["now"])
         with patch("aha.time_ranges.current_time", return_value=moment("2026-10-26T10:00:01")):
-            newer = self.store.analyze_time_range(intent, availability_mode="all")
+            newer = self.store.analyze_time_range(intent)
         self.assertEqual(newer["summary"]["record_count"], 2)
         self.assertNotEqual(newer["selection_hash"], analysis["selection_hash"])
 
@@ -412,70 +367,6 @@ class PreciseLedgerTests(unittest.TestCase):
                          {"start", "last"})
         for kind in ("daily", "models"):
             self.assert_totals(result["summary"], self.all_rows(result, kind))
-
-    def test_new_frozen_incompleteness_does_not_get_rejudged_after_coverage_changes(self) -> None:
-        original = detail()
-        candidate = detail("candidate", model="other-model")
-        self.store.sync_data(source_data([original, candidate]), trust="live")
-        adjusted = source_data([original, {**candidate, "total_cost_usd": "99"}])
-        adjusted["source"]["name"] = "other.sql"
-        self.store.sync_data(adjusted)
-        intent = custom("2026-10-26T01:00", "2026-10-26T01:00")
-        before = self.store.analyze_time_range(intent)
-        first = self.store.create_batch(before, claim(), "incomplete-first")
-        case = next(c for c in self.store.list_reconciliations() if c["type"] == "revision")
-        self.store.resolve_reconciliation(case["id"], "current", "后续已经核对完整明细")
-        current = self.store.analyze_time_range(intent, availability_mode="all")
-        self.assertTrue(current["summary_complete"])
-        frozen = frozen_analysis(self.store, first["id"])
-        changed = self.store.create_batch(frozen, claim(purpose="保留原部分依据"),
-                                          "incomplete-revision", first["id"])
-        self.assertEqual(changed["summary"], before["summary"])
-        self.assertFalse(changed["summary_complete"])
-        self.assertEqual(changed["pending_count"], before["pending_count"])
-        self.assertEqual(changed["warnings"], before["warnings"])
-
-    def test_exact_target_exemption_and_exclusions_share_partial_range(self) -> None:
-        self.store.sync_data(source_data([
-            precise_detail("own", "2026-10-26T10:00:00", total_cost_usd="0.1"),
-            precise_detail("other", "2026-10-26T10:01:00", total_cost_usd="0.2"),
-            precise_detail("outside", "2026-10-26T11:00:00", total_cost_usd="99"),
-        ]), trust="live")
-        first_range = custom("2026-10-26T10:00", "2026-10-26T10:00")
-        own = self.store.create_batch(self.store.analyze_time_range(first_range), claim(), "own")
-        self.store.create_batch(self.store.analyze_time_range(
-            custom("2026-10-26T10:01", "2026-10-26T10:01")), claim(), "other")
-        result = self.store.analyze_time_range(
-            custom("2026-10-26T10:00", "2026-10-26T10:01"), target_batch_id=own["id"])
-        self.assertEqual(result["summary"]["total_cost_usd"], "0.1")
-        self.assertEqual(result["unassigned_count"], 1)
-        self.assertEqual(result["availability"]["matched_summary"]["total_cost_usd"], "0.3")
-        self.assertEqual(result["availability"]["excluded_summary"]["total_cost_usd"], "0.2")
-        self.assertEqual(result["availability"]["excluded_groups"][0]["record_count"], 1)
-        for kind in ("daily", "models"):
-            self.assert_totals(result["summary"], self.all_rows(result, kind))
-        with self.assertRaises(AppError) as failure:
-            self.store.create_batch(result, claim(), "wrong-new")
-        self.assertEqual(failure.exception.code, "analysis_target_mismatch")
-
-    def test_range_changes_business_identity_without_changing_member_digest(self) -> None:
-        self.store.sync_data(source_data(), trust="live")
-        selected = self.store.analyze_time_range(custom("2026-10-26T01:00", "2026-10-26T01:00"))
-        first = self.store.create_batch(selected, claim(), "first")
-        wider = self.store.analyze_time_range(
-            custom("2026-10-26T00:59", "2026-10-26T01:00"), target_batch_id=first["id"],
-            expected_generation=first["generation"], expected_active_version=1)
-        second = self.store.create_batch(wider, claim(), "wider", first["id"])
-        self.assertEqual(second["version"], 2)
-        revisions = self.store._db.execute(
-            "SELECT selection_hash,business_hash FROM revisions ORDER BY version").fetchall()
-        self.assertEqual(revisions[0]["selection_hash"], revisions[1]["selection_hash"])
-        self.assertNotEqual(revisions[0]["business_hash"], revisions[1]["business_hash"])
-        forged = frozen_analysis(self.store, first["id"])
-        forged["time_range"]["start_at"] = "2026-10-26T00:58:00+08:00"
-        with self.assertRaises(AppError) as failure:
-            self.store.create_batch(forged, claim(purpose="changed"), "forged", first["id"])
-        self.assertEqual(failure.exception.code, "invalid_analysis")
 
     def test_partial_day_query_seeks_index_and_work_stays_bounded_by_selected_day(self) -> None:
         target = [detail("target-a"), detail("target-b", created_at=detail()["created_at"] + 1)]
@@ -562,7 +453,7 @@ class PreciseLedgerTests(unittest.TestCase):
         self.assertLess(forward_work, 10000)
         self.assertLess(reverse_work, 10000)
 
-    def test_independent_v3_zip_and_frozen_rows_survive_new_writer_and_fact_changes(self) -> None:
+    def test_independent_v3_zip_and_frozen_rows_survive_fact_changes_and_restore(self) -> None:
         # Construct the old persisted contract directly. Neither analyze() nor
         # create_batch()/build_evidence() creates this fixture, so the current
         # writer cannot accidentally stand in for compatibility evidence.
@@ -595,7 +486,7 @@ class PreciseLedgerTests(unittest.TestCase):
         original_analysis_json = canonical_bytes(analysis).decode()
         batch = {"id": "legacy-v3", "number": "AHA-000001", "version": 1,
                  "created_at": "2026-10-26T02:00:00+00:00"}
-        member = member_from_row(original_row, "detail")
+        member = {**original_row, "key": record["record_key"]}
         member.update(version_id=record["version_id"], project_id=None, project_name="未归属",
                       assignment_origin="unassigned", pricing_status="available")
         files = {
@@ -637,61 +528,41 @@ class PreciseLedgerTests(unittest.TestCase):
             ))
             self.store._db.execute("INSERT INTO revision_members VALUES(?,?,?,?,?,?,?,?,?)", (
                 batch["id"], 1, record["record_key"], record["version_id"], "detail",
-                scope_key(member), semantic_key(member), canonical_bytes(member).decode(),
+                record["scope_key"], record["semantic_key"], canonical_bytes(member).decode(),
                 frozen_json,
             ))
             self.store._db.execute("INSERT INTO usage_claims VALUES(?,?,?,?,?,?,?)", (
-                record["record_key"], batch["id"], 1, "detail", scope_key(member),
-                semantic_key(member), canonical_bytes(member).decode(),
+                record["record_key"], batch["id"], 1, "detail", record["scope_key"],
+                record["semantic_key"], canonical_bytes(member).decode(),
             ))
             self.store._db.execute("UPDATE billing_sequence SET next_number=2 WHERE id=1")
             self.store._db.execute("UPDATE settings SET value='1' WHERE key='claim_revision'")
-            self.store.refresh_availability(self.store._db)
         self.store.close()
         self.store = Store(self.root)
-        old = self.store.batch_detail(batch["id"])
-        self.assertEqual(old["time_range"]["intent"]["kind"], "legacy_dates")
-        self.assertIsNone(old["summary_complete"])
-        self.assertNotIn("time_coverage", old)
-        self.assertIsNone(old["assignment_coverage"])
-        self.assertIsNone(old["revisions"][0]["analysis"]["assignment_coverage"])
-        self.assertEqual(old["warnings"], analysis["warnings"])
-        self.assertEqual(self.store.download(batch["id"], 1)[0].read_bytes(), original_bytes)
-        unchanged = self.store.create_batch(
-            frozen_analysis(self.store, batch["id"]), claim(), "legacy-no-change", batch["id"],
-        )
-        self.assertEqual(unchanged["version"], 1)
         self.store.sync_data(source_data([detail(total_cost_usd="99")]), metadata(), trust="live")
-        frozen = frozen_analysis(self.store, batch["id"])
-        revised = self.store.create_batch(frozen, claim(purpose="仅补充用途"), "legacy-revise",
-                                         batch["id"])
-        self.assertEqual(revised["version"], 2)
-        detail_summary = {key: value for key, value in summary.items()
-                          if key not in {"rollup_record_count", "rollup_count", "rollup_cost_usd",
-                                         "detail_cost_usd"}}
-        self.assertEqual(revised["summary"], detail_summary)
-        self.assertIsNone(revised["summary_complete"])
-        self.assertIsNone(revised["assignment_coverage"])
-        with zipfile.ZipFile(self.store.download(batch["id"], 2)[0]) as package:
-            new_manifest = json.loads(package.read("导出信息.json"))
-            self.assertEqual(new_manifest["manifest_version"], 5)
-            self.assertEqual(new_manifest["summary"], detail_summary)
-            self.assertNotIn("time_coverage", new_manifest)
-            self.assertIsNone(new_manifest["summary_complete"])
-            self.assertIsNone(new_manifest["assignment_coverage"])
-            self.assertEqual(new_manifest["selection_hash"], selection_hash)
-            self.assertEqual(new_manifest["members"][0]["version_id"], record["version_id"])
-            report = package.read("费用说明.html").decode()
-            self.assertIn("沿用旧记录的冻结用量与说明，未重新判断历史资料完整性", report)
-            self.assertIn(analysis["warnings"][0], report)
-        raw = self.store._db.execute(
-            "SELECT analysis_json FROM revisions WHERE batch_id=? AND version=1", (batch["id"],)
-        ).fetchone()[0]
-        self.assertEqual(raw, original_analysis_json)
-        submitted = self.store.set_status(batch["id"], 2, "submitted", revised["generation"])
-        withdrawn = self.store.withdraw_batch(
-            batch["id"], submitted["generation"], "补充说明", "back"
-        )
-        self.store.void_batch(batch["id"], withdrawn["generation"], "纠正材料", "void-old")
-        self.assertEqual(hashlib.sha256(self.store.download(batch["id"], 1)[0].read_bytes())
-                         .hexdigest(), original_sha)
+        current = self.store.analyze("2026-10-26", "2026-10-26")
+        self.assertEqual(current["summary"]["total_cost_usd"], "99")
+        self.assertEqual(path.read_bytes(), original_bytes)
+        archive = self.root.parent / f"{self.root.name}-history.aha-backup"
+        self.addCleanup(archive.unlink, missing_ok=True)
+        self.store.create_backup(archive)
+        restored = self.root.parent / f"{self.root.name}-restored"
+        self.addCleanup(shutil.rmtree, restored, ignore_errors=True)
+        self.store.restore_backup(archive, restored)
+        self.assertEqual((restored / "packages" / path.name).read_bytes(), original_bytes)
+        with closing(Store(restored)) as recovered:
+            saved = recovered._db.execute(
+                "SELECT analysis_json,zip_hash FROM revisions WHERE batch_id=?", (batch["id"],)
+            ).fetchone()
+            self.assertEqual(tuple(saved), (original_analysis_json, original_sha))
+            frozen = recovered._db.execute(
+                "SELECT usage_version_id,frozen_json FROM revision_members WHERE batch_id=?",
+                (batch["id"],),
+            ).fetchone()
+            self.assertEqual(tuple(frozen), (record["version_id"], frozen_json))
+        with zipfile.ZipFile(path) as package:
+            self.assertEqual(json.loads(package.read("导出信息.json"))["manifest_version"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy_billing_fixtures import archive_usage
 from test_storage_helpers import detail, rollup, source_data
 
 from aha import backup, ledger, migrations
@@ -270,3 +272,236 @@ class FreshSchemaTests(unittest.TestCase):
                     )
             finally:
                 upgraded.close()
+
+    def test_report_retirement_keeps_distinct_requests_reobserved_from_one_source(self) -> None:
+        first, second = detail("first"), detail("second")
+        keys = [record_key(row) for row in (first, second)]
+        for version in (5, 7):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                data = Path(directory)
+                with closing(Store(data)) as store:
+                    store.sync_data(source_data([first]), source_id="same-history")
+                    store.sync_data(source_data([first, second]), source_id="same-history")
+                    self.assertEqual(store.list_reconciliations(), [])
+                    before = store.analyze("2026-10-26", "2026-10-26")["summary"]
+                    self.assertEqual(before["record_count"], 2)
+                    _, (package,) = archive_usage(store, keys[:1])
+                    original = package.read_bytes()
+                    with store._transaction():
+                        db = store._db
+                        if version == 5:
+                            _downgrade_to_schema_five(db)
+                            db.execute("""UPDATE usage_claims SET kind='rollup',
+                                record_key='rollup:archived',scope_key='different-scope',
+                                semantic_key=NULL,member_json=json_set(member_json,'$.kind','rollup')
+                            """)
+                        else:
+                            db.execute("""UPDATE usage_records SET availability_state='claimed',
+                                usage_reason='identity' WHERE record_key=?""", (keys[0],))
+                            db.execute("""UPDATE usage_records SET availability_state='pending',
+                                usage_reason='overlap' WHERE record_key=?""", (keys[1],))
+                            db.execute("PRAGMA user_version=7")
+                        ledger.refresh_daily(db)
+                        migrations.validate_structure(db, version)
+
+                with closing(Store(data)) as upgraded:
+                    analysis = upgraded.analyze("2026-10-26", "2026-10-26")
+                    self.assertEqual(analysis["summary"], before)
+                    self.assertEqual(analysis["pending_count"], 0)
+                    self.assertEqual(upgraded.list_reconciliations(), [])
+                    self.assertEqual(package.read_bytes(), original)
+
+    def test_v7_upgrade_and_restore_leave_historical_packages_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            data = base / "legacy"
+            paired_at = datetime(2026, 10, 27, 15, 59, 59, tzinfo=UTC)
+            history = detail("history", created_at=int(paired_at.timestamp()), total_cost_usd="0.1")
+            past_key = record_key(history)
+            with closing(Store(data)) as store:
+                project = store.save_project(None, "旧项目", "", [])["project"]["id"]
+                store.sync_data(source_data([history]), trust="live")
+                store.assign_keys([past_key], project)
+                _, historical = archive_usage(
+                    store, [past_key], revision_count=2, status="reimbursed",
+                )
+                voided, voided_packages = archive_usage(store, [past_key], lifecycle="voided")
+                packages = {
+                    path.name: path.read_bytes() for path in (*historical, *voided_packages)
+                }
+                with store._transaction():
+                    db = store._db
+                    source, run, now = db.execute(
+                        "SELECT source_id,id,completed_at FROM sync_runs"
+                    ).fetchone()
+                    receipt = {
+                        **history, "request_id": "paired", "data_source": "codex_native",
+                        "created_at": history["created_at"] + 1, "total_cost_usd": "10",
+                    }
+                    archived_only = {
+                        **receipt, "request_id": "archived-only", "session_id": "s2",
+                        "total_cost_usd": "0.2",
+                    }
+                    open_review = {**receipt, "request_id": "unverified", "session_id": "s3"}
+                    suppressed = {**receipt, "request_id": "suppressed", "session_id": "s4"}
+                    reviewed = None
+                    for candidate in (receipt, archived_only, open_review, suppressed):
+                        key = record_key(candidate)
+                        version = db.execute("""
+                            INSERT INTO usage_versions(
+                                record_key,content_hash,payload_json,created_at,source_id)
+                            VALUES(?,?,?,?,?) RETURNING id
+                        """, (key, row_fingerprint(candidate), json.dumps(candidate), now, source)
+                        ).fetchone()[0]
+                        ledger.set_current(db, version)
+                        if candidate is receipt:
+                            db.execute("INSERT INTO codex_event_evidence VALUES(?,?,?,?,?,?,?)", (
+                                version, source, "paired-proof", "paired-event", run, None,
+                                json.dumps({
+                                    "kind": "response", "snapshot_timestamp": paired_at.isoformat(),
+                                }),
+                            ))
+                        if candidate is open_review:
+                            reviewed = ledger.create_case(
+                                db, "native_uncertain", "旧资料缺少来源依据。", {},
+                                key=key, source_id=source,
+                            )
+                            db.execute(
+                                "UPDATE usage_records SET availability_state='pending',"
+                                "usage_reason='reconciliation' WHERE record_key=?", (key,),
+                            )
+                        if candidate in (receipt, archived_only):
+                            db.execute(
+                                "UPDATE usage_records SET availability_state='pending',"
+                                "usage_reason='overlap' WHERE record_key=?", (key,),
+                            )
+                        if candidate is suppressed:
+                            db.execute(
+                                "INSERT INTO record_aliases VALUES(?,?,'已核实相同')",
+                                (key, past_key),
+                            )
+                            db.execute(
+                                "UPDATE usage_records SET suppressed=1 WHERE record_key=?", (key,),
+                            )
+                    db.execute(
+                        "UPDATE usage_records SET availability_state='claimed',"
+                        "usage_reason='identity' WHERE record_key=?", (past_key,),
+                    )
+                    ledger.refresh_daily(db)
+                    db.execute("PRAGMA user_version=7")
+                    migrations.validate_structure(db, 7)
+                    before = [tuple(row) for row in db.execute(
+                        "SELECT * FROM revision_members ORDER BY batch_id,version,record_key"
+                    )]
+            archive = base / "old.aha-backup"
+            self.assertEqual(backup.create_backup(data, archive)["store_schema_version"], 7)
+            old_archive_bytes = archive.read_bytes()
+            restored = base / "restored"
+            result = backup.restore_backup(archive, restored)
+            self.assertEqual(result["store_schema_version"], SCHEMA_VERSION)
+            self.assertEqual(archive.read_bytes(), old_archive_bytes)
+            for target in (data, restored):
+                with self.subTest(target=target.name), closing(Store(target)) as upgraded:
+                    with upgraded.read_connection() as db:
+                        migrations.validate_structure(db, SCHEMA_VERSION)
+                        self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                        self.assertEqual([tuple(row) for row in db.execute(
+                            "SELECT * FROM revision_members ORDER BY batch_id,version,record_key"
+                        )], before)
+                        self.assertEqual(db.execute(
+                            "SELECT lifecycle FROM batches WHERE id=?", (voided,)
+                        ).fetchone()[0], "voided")
+                        self.assertEqual(db.execute(
+                            "SELECT canonical_key FROM record_aliases WHERE alias_key=?",
+                            (record_key(suppressed),),
+                        ).fetchone()[0], past_key)
+                    self.assertEqual({
+                        path.name: path.read_bytes() for path in (target / "packages").iterdir()
+                    }, packages)
+                    result = upgraded.analyze("2026-10-27", "2026-10-28")
+                    self.assertEqual(result["summary"]["total_cost_usd"], "0.3")
+                    self.assertEqual(result["summary"]["record_count"], 2)
+                    self.assertEqual(result["summary"]["total_tokens"], 260)
+                    self.assertEqual(result["pending_count"], 2)
+                    self.assertFalse(result["summary_complete"])
+                    self.assertEqual(upgraded.analyze("2026-10-01", "2026-10-31")["summary"],
+                                     result["summary"])
+                    self.assertEqual(upgraded.analyze("2026-10-27", "2026-10-28", project)[
+                        "summary"]["total_cost_usd"], "0.1")
+                    trend = upgraded.analysis_trend(result)["points"]
+                    self.assertEqual(
+                        [(point["record_count"], point["total_cost_usd"]) for point in trend],
+                        [(1, "0.1"), (1, "0.2")],
+                    )
+                    self.assertEqual(
+                        {row["record_key"]: row["usage_state"]
+                         for row in upgraded.iter_analysis_rows(result)},
+                        {past_key: "available", record_key(archived_only): "available",
+                         record_key(receipt): "pending", record_key(open_review): "pending"},
+                    )
+                    with upgraded.read_connection() as db:
+                        cases = dict(db.execute(
+                            "SELECT record_key,id FROM reconciliation_cases WHERE state='open'"
+                        ))
+                    self.assertEqual(set(cases), {record_key(receipt), record_key(open_review)})
+                    self.assertEqual(cases[record_key(open_review)], reviewed)
+                    receipt_case = upgraded.reconciliation_detail(cases[record_key(receipt)])
+                    self.assertEqual(receipt_case["type"], "identity")
+                    self.assertEqual(
+                        receipt_case["current_summary"]["created_at"], history["created_at"],
+                    )
+                    upgraded.resolve_reconciliation(
+                        receipt_case["id"], "same", "已核对为同一用量", receipt_case["generation"],
+                    )
+                    confirmed = upgraded.analyze("2026-10-27", "2026-10-28")
+                    self.assertEqual(confirmed["summary"], result["summary"])
+                    self.assertEqual(confirmed["pending_count"], 1)
+                    self.assertEqual({
+                        path.name: path.read_bytes() for path in (target / "packages").iterdir()
+                    }, packages)
+
+    def test_failed_v7_reimbursement_upgrade_leaves_the_old_database_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            with closing(Store(data)) as store:
+                store.sync_data(source_data(), trust="live")
+                _, (original,) = archive_usage(store)
+                original_bytes = original.read_bytes()
+                with store._transaction():
+                    store._db.execute(
+                        "UPDATE usage_records SET availability_state='claimed',"
+                        "usage_reason='identity'"
+                    )
+                    ledger.refresh_daily(store._db)
+                    store._db.execute("PRAGMA user_version=7")
+            retire = migrations._retire_reimbursement_states
+
+            def interrupted(connection: sqlite3.Connection, *, retiring_rollups: bool) -> None:
+                retire(connection, retiring_rollups=retiring_rollups)
+                raise AppError("synthetic_failure", "测试在重算后中断。")
+
+            with (
+                patch.object(migrations, "_retire_reimbursement_states", interrupted),
+                self.assertRaises(AppError) as failed,
+            ):
+                Store(data)
+            self.assertEqual(failed.exception.code, "synthetic_failure")
+            with closing(sqlite3.connect(data / "aha.sqlite3")) as connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+                self.assertEqual(connection.execute(
+                    "SELECT availability_state FROM usage_records"
+                ).fetchone()[0], "claimed")
+                for table in ("daily_usage_stats", "monthly_usage_stats"):
+                    self.assertEqual(connection.execute(f"SELECT state FROM {table}").fetchone()[0],
+                                     "claimed")
+                migrations.validate_structure(connection, 7)
+            self.assertEqual(original.read_bytes(), original_bytes)
+            rollback, = (data / "backups").glob("before-schema8-*.aha-backup")
+            restored = data.parent / f"{data.name}-recovered"
+            self.addCleanup(shutil.rmtree, restored, ignore_errors=True)
+            backup.restore_backup(rollback, restored)
+            with closing(Store(restored)) as recovered:
+                analysis = recovered.analyze("2026-10-26", "2026-10-26")
+                self.assertEqual(analysis["summary"]["record_count"], 1)
+                restored_package = restored / "packages" / original.name
+                self.assertEqual(restored_package.read_bytes(), original_bytes)

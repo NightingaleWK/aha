@@ -10,8 +10,9 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from legacy_billing_fixtures import archive_usage
 from native_usage_fixtures import CACHED, INPUT, MODEL, OUTPUT, SESSION, START, write_rollout
-from test_storage_helpers import claim, detail, metadata, rollup, source_data
+from test_storage_helpers import detail, metadata, rollup, source_data
 
 from aha import source_bindings
 from aha.codex_sessions import CodexSource, probe_source
@@ -76,16 +77,15 @@ class DeviceContinuityTests(unittest.TestCase):
             first_key = connection.execute("SELECT record_key FROM usage_records").fetchone()[0]
         project = self.store.save_project(None, "原项目", "", [])['project']['id']
         self.store.assign_keys([first_key], project)
-        saved = self.store.create_batch(self.query(), claim(), "old-device-claim")
-        package, _ = self.store.download(saved["id"], 1)
+        _, (package,) = archive_usage(self.store, [first_key])
         before_sha = hashlib.sha256(package.read_bytes()).hexdigest()
         write_rollout(self.source, 2, first_index=1)
         binding = self.bind_source()
         self.assertNotEqual(binding.source_id, old.source_id)
         result = self.sync_source()
         self.assertEqual((result["new_count"], result["unchanged_count"]), (1, 1))
-        self.assertEqual(self.query()["summary"]["record_count"], 1)
-        self.assertEqual(self.query(project)["summary"]["record_count"], 0)
+        self.assertEqual(self.query()["summary"]["record_count"], 2)
+        self.assertEqual(self.query(project)["summary"]["record_count"], 1)
         with self.store.read_connection() as connection:
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM usage_records").fetchone()[0], 2
@@ -95,8 +95,7 @@ class DeviceContinuityTests(unittest.TestCase):
             )
         same = self.sync_source()
         self.assertEqual((same["new_count"], same["revised_count"]), (0, 0))
-        restored_package, _ = self.store.download(saved["id"], 1)
-        self.assertEqual(hashlib.sha256(restored_package.read_bytes()).hexdigest(), before_sha)
+        self.assertEqual(hashlib.sha256(package.read_bytes()).hexdigest(), before_sha)
 
     def test_empty_new_source_preserves_history_and_repeated_binding_is_idempotent(self) -> None:
         self.old_source()

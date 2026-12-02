@@ -9,8 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from legacy_billing_fixtures import archive_usage
 from test_codex_sessions import FOLLOWUP, _compacted, _context, _header, _response, _snapshot
-from test_storage_helpers import claim, detail, metadata, source_data
+from test_storage_helpers import detail, metadata, source_data
 
 from aha import backup
 from aha.codex_sessions import CodexSource
@@ -66,20 +67,20 @@ class NativeSyncTests(unittest.TestCase):
         with patch("aha.native_sync.scan_source", side_effect=scan):
             return self.store.sync_codex(source, source_id or source.kind, since=since)
 
-    def query(self, mode: str = "available") -> dict:
-        return self.store.analyze("2026-10-24", "2026-10-26", availability_mode=mode)
+    def query(self) -> dict:
+        return self.store.analyze("2026-10-24", "2026-10-26")
 
-    def test_copies_and_resume_preserve_distinct_same_second_claimable_events(self) -> None:
+    def test_copies_and_resume_preserve_distinct_same_second_events(self) -> None:
         first = usage("event-1")
         capture = self.sync([first, usage("event-1", "archived_sessions/same.jsonl.zst")])
         self.assertEqual(capture["new_count"], 1)
-        claim_one = self.store.create_batch(self.query(), claim(), "claim-same-second-first")
+        _, (package,) = archive_usage(self.store)
+        original = package.read_bytes()
         result = self.sync([first, usage("event-2", priced=False)], source=WSL, offset=200)
         self.assertEqual((result["new_count"], result["unchanged_count"]), (1, 1))
         self.assertEqual(result["pending_count"], 0)
-        self.assertEqual(self.query()["summary"]["record_count"], 1)
+        self.assertEqual(self.query()["summary"]["record_count"], 2)
         self.assertEqual(self.query()["summary"]["unpriced_count"], 1)
-        self.assertEqual(self.query("all")["summary"]["record_count"], 2)
         repeated = self.sync(expected_cursor={"offset": 100}, offset=100)
         self.assertEqual(repeated["new_count"], 0)
         self.assertEqual(repeated["state"], "completed")
@@ -94,7 +95,7 @@ class NativeSyncTests(unittest.TestCase):
                 database.execute("SELECT COUNT(*) FROM usage_versions").fetchone()[0], 2
             )
             self.assertEqual(database.execute("SELECT COUNT(*) FROM usage_claims").fetchone()[0], 1)
-        self.store.download(claim_one["id"], claim_one["version"])
+        self.assertEqual(package.read_bytes(), original)
 
     def test_failed_second_source_does_not_commit_its_event_or_cursor(self) -> None:
         self.sync([usage("first")])
@@ -130,17 +131,17 @@ class NativeSyncTests(unittest.TestCase):
         self.assertEqual(self.store.list_reconciliations(), [])
         self.assertEqual(self.query()["summary"]["total_cost_usd"], "0.1234567")
 
-    def test_archived_claim_still_protects_a_day_and_model(self) -> None:
+    def test_archived_rollup_does_not_exclude_new_detail(self) -> None:
         self.sync([usage("existing")])
-        batch = self.store.create_batch(self.query(), claim(), "existing-reimbursement")
-        # Emulate a legacy claim retained solely for the frozen material after migration.
+        batch, _ = archive_usage(self.store)
+        # The retired aggregate claim survives in the archive tables.
         archived = {
             "date": "2026-10-24", "model": "historical-model-alias", "pricing_model": "model-a",
         }
         with self.store._transaction():
             self.store._db.execute(
                 "INSERT INTO usage_claims VALUES(?,?,?,'rollup',?,NULL,?)",
-                ("rollup:archived", batch["id"], batch["version"], "archived-scope",
+                ("rollup:archived", batch, 1, "archived-scope",
                  self.store._encode(archived)),
             )
         on_archived_day = int(datetime.fromisoformat("2026-10-24T12:00:00+08:00").timestamp())
@@ -157,31 +158,58 @@ class NativeSyncTests(unittest.TestCase):
                 ("2026-10-24",),
             ))
         self.assertEqual(states, {
-            record_key(overlap.row): "pending", record_key(unrelated.row): "available",
+            record_key(overlap.row): "available", record_key(unrelated.row): "available",
         })
-        self.assertEqual(self.query()["summary"]["record_count"], 1)
+        self.assertEqual(self.query()["summary"]["record_count"], 3)
 
-    def test_late_paired_snapshot_refreshes_archived_claim_eligibility(self) -> None:
+    def test_late_paired_snapshot_does_not_reinstate_archived_claim(self) -> None:
         self.sync([usage("existing")])
-        batch = self.store.create_batch(self.query(), claim(), "existing-reimbursement")
+        batch, _ = archive_usage(self.store)
         with self.store._transaction():
             self.store._db.execute(
                 "INSERT INTO usage_claims VALUES(?,?,?,'rollup',?,NULL,?)",
-                ("rollup:archived", batch["id"], batch["version"], "archived-scope",
+                ("rollup:archived", batch, 1, "archived-scope",
                  self.store._encode({"date": "2026-10-26", "model": "model-a"})),
             )
         stamp = datetime.fromisoformat("2026-10-25T23:59:59+08:00")
         event = usage("across-midnight", created_at=int(stamp.timestamp()))
         event.evidence["timestamp"] = stamp.isoformat()
-        before = self.sync([event], expected_cursor={"offset": 100})
-        self.assertEqual(self.query()["summary"]["record_count"], 1)
+        self.sync([event], expected_cursor={"offset": 100})
+        self.assertEqual(self.query()["summary"]["record_count"], 2)
         event.evidence["snapshot_id"] = "paired-request"
         event.evidence["snapshot_timestamp"] = "2026-10-25T16:00:00.001Z"
         after = self.sync([event], source=WSL)
         self.assertEqual((after["state"], after["unchanged_count"]), ("completed", 1))
-        self.assertGreater(after["data_revision"], before["data_revision"])
-        self.assertEqual(self.query()["summary"]["record_count"], 0)
-        self.assertEqual(self.query("all")["summary"]["record_count"], 1)
+        self.assertEqual(self.query()["summary"]["record_count"], 2)
+        self.assertEqual(self.query()["pending_count"], 0)
+        self.assertEqual(self.store.list_reconciliations(), [])
+
+    def test_late_pair_across_midnight_opens_identity_review_for_actual_history(self) -> None:
+        snapshot = "2026-10-25T15:59:59.999999Z"
+        stamp = int(datetime.fromisoformat(snapshot).timestamp())
+        history = detail("prior-beijing-day", created_at=stamp)
+        self.store.sync_data(source_data([history]), metadata(), trust="live")
+        native = usage("next-beijing-day", created_at=stamp + 1)
+        native.evidence["timestamp"] = "2026-10-25T16:00:00.001Z"
+        self.sync([native])
+        self.assertEqual(self.store.list_reconciliations(), [])
+        self.assertEqual(self.query()["summary"]["record_count"], 2)
+
+        native.evidence.update(snapshot_id="late-midnight-pair", snapshot_timestamp=snapshot)
+        self.sync([native], source=WSL)
+        case, = self.store.list_reconciliations()
+        self.assertEqual(case["type"], "identity")
+        self.assertEqual(case["current_summary"]["created_at"], stamp)
+        self.assertEqual(self.query()["summary"]["record_count"], 1)
+        self.assertEqual(self.query()["pending_count"], 1)
+
+        self.store.resolve_reconciliation(
+            case["id"], "independent", "确认是独立用量", case["generation"],
+        )
+        self.sync([native], expected_cursor={"offset": 100})
+        self.assertEqual(self.store.list_reconciliations(), [])
+        self.assertEqual(self.query()["summary"]["record_count"], 2)
+        self.assertEqual(self.query()["pending_count"], 0)
 
     def test_repairing_old_file_progress_keeps_native_facts_and_costs(self) -> None:
         local_root = self.root / "codex"
@@ -239,7 +267,7 @@ class NativeSyncTests(unittest.TestCase):
         provisional.evidence["pending_reason"] = "cumulative_baseline_unconfirmed"
         first = self.sync([provisional], coverage="partial")
         self.assertEqual(first["state"], "needs_review")
-        self.assertEqual(self.query("all")["summary"]["record_count"], 0)
+        self.assertEqual(self.query()["summary"]["record_count"], 0)
         case = self.store.list_reconciliations()[0]
         self.assertEqual(case["choices"], ["current"])
         self.assertEqual(case["pending_reason"], "cumulative_baseline_unconfirmed")
@@ -257,12 +285,12 @@ class NativeSyncTests(unittest.TestCase):
         snapshot = usage("snapshot", total_cost_usd="9")
         snapshot.evidence.update(kind="snapshot", snapshot_id="same-snapshot")
         self.sync([snapshot], source=WSL)
-        self.assertEqual(self.query("all")["summary"]["total_cost_usd"], "0.1234567")
+        self.assertEqual(self.query()["summary"]["total_cost_usd"], "0.1234567")
         case = self.store.list_reconciliations()[0]
         self.assertTrue(case["native_snapshot_pair"])
         self.store.resolve_reconciliation(case["id"], "same", "已核对同一调用")
         self.assertEqual(self.store.list_reconciliations(), [])
-        self.assertEqual(self.query("all")["summary"]["total_cost_usd"], "0.1234567")
+        self.assertEqual(self.query()["summary"]["total_cost_usd"], "0.1234567")
 
     def test_expanding_cutover_replays_outside_the_original_beijing_day(self) -> None:
         boundary = int(detail()["created_at"]) - 3600
@@ -299,7 +327,7 @@ class NativeSyncTests(unittest.TestCase):
         self.assertEqual(case["type"], "identity")
         self.assertEqual(case["current_summary"]["created_at"], historic["created_at"])
         self.assertTrue(self.store.reconciliation_page({})["cases"][0]["batch_eligible"])
-        self.assertEqual(self.query("all")["summary"]["total_cost_usd"], "0.1234567")
+        self.assertEqual(self.query()["summary"]["total_cost_usd"], "0.1234567")
 
     def test_history_lookup_preserves_the_last_microsecond_of_a_paired_second(self) -> None:
         history_second = 23_064_858_843  # 2700-11-24T09:14:03Z.
