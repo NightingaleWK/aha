@@ -946,3 +946,25 @@ v0.5.1已正式公开，发布源码f044119；功能PR11与发布PR12均合入ma
 ### Status
 
 [OK] **Completed**
+
+
+## Session 35: 周期统计走势与提示间距
+<!-- trellis-session: v=2 fp=a5274f1b02b454b8 -->
+
+**Date**: 2026-12-02
+**Task**: 周期统计走势与提示间距
+**Branch**: `codex/quota-cycle-chart-spacing`
+
+### Summary
+
+周额度分段阶梯、日刻度及待核对提示间距已通过 Windows 桌面验收。用户选择先补齐发版条件。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `6c7e861` | fix: 优化周期统计走势与提示间距 |
+
+### Status
+
+[OK] **Completed**
