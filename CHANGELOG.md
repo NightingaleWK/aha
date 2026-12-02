@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.11.0](https://github.com/NightingaleWK/aha/compare/v0.10.0...v0.11.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* 退役报销流程和材料生成，既有报销记录和 ZIP 随旧账本与完整备份保全。
+
+### 新增功能
+
+* 移除报销功能并统一用量统计 ([8e69a89](https://github.com/NightingaleWK/aha/commit/8e69a892be1a91718551f42809413520f6da7ebb))
+
 ## [0.10.0](https://github.com/NightingaleWK/aha/compare/v0.9.0...v0.10.0) (2026-12-01)
 
 
