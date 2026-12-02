@@ -924,3 +924,25 @@ v0.5.1已正式公开，发布源码f044119；功能PR11与发布PR12均合入ma
 ### Next Steps
 
 - 走功能 PR 和发布 PR 的 Windows CI，核对正式候选。
+
+
+## Session 34: 移除报销并统一用量统计
+<!-- trellis-session: v=2 fp=fc7896794b25f1a4 -->
+
+**Date**: 2026-12-02
+**Task**: 移除报销并统一用量统计
+**Branch**: `codex/retire-reimbursement`
+
+### Summary
+
+历史报销及原包随完整备份保全，Windows 桌面成品已验收。维护者选择先补齐发版条件。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `8e69a89` | feat!: 移除报销功能并统一用量统计 |
+
+### Status
+
+[OK] **Completed**
