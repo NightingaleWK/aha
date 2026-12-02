@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "version": "0.11.1",
+  "base_sha": "4913748e39a09129420ab51afbe6f4cda37e2dc8",
+  "previous_tag": "v0.11.0",
+  "fragment_ids": [
+    "quota-cycle-chart-spacing"
+  ],
+  "notes_sha256": "73f640c2743daf0b0778ab0c7b572b94166cac10ab6cb4ca8152f868cc986bca"
+}

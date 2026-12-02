@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.1](https://github.com/NightingaleWK/aha/compare/v0.11.0...v0.11.1) (2026-12-02)
+
+
+### 问题修复
+
+* 优化周期统计走势与提示间距 ([2cffd51](https://github.com/NightingaleWK/aha/commit/2cffd518668582b0f0597d26f65f8c8f850f6488))
+* 优化周期统计走势与提示间距 ([b17e531](https://github.com/NightingaleWK/aha/commit/b17e53144d9fe1138759fbbe76a9741618bce707))
+
 ## [0.11.0](https://github.com/NightingaleWK/aha/compare/v0.10.0...v0.11.0) (2026-12-02)
 
 
