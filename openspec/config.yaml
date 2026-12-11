@@ -1,0 +1,22 @@
+schema: spec-driven
+
+context: |
+  使用简体中文编写正文，保留 OpenSpec 结构标题和 SHALL/MUST、WHEN/THEN。
+  aha 是 Windows 本机 Codex 用量、参考费用和额度分析工具，使用只读来源、独立 SQLite 台账和本机 Web 界面。
+  进入仓库先读 AGENTS.md、相关 openspec/specs 及 docs/development/engineering.md。
+  Codex 与 Antigravity 共用项目级技能和同一 change ID。续办先读现有任务、授权、阻塞和验证记录。
+rules:
+  proposal:
+    - 说明受影响的现行能力、使用场景和本次授权边界。
+  specs:
+    - 新能力的 delta 写明有实际内容的 Purpose，归档后校验正式规范。
+    - 结合近期实现、测试及既有用户决定写可观察场景，包括异常、权限和适用的历史兼容。
+  tasks:
+    - 按实际影响写验收项，分别记录已执行、仅查阅和仍需验证的证据。
+operations:
+  apply:
+    guidance:
+      - 按已确认的实施范围推进，使用隔离合成资料。可见功能变更遵守桌面交付合同。
+  archive:
+    guidance:
+      - 严格校验，核对任务与证据并将行为差异同步到正式规范。收尾依项目合同做清理和发版评估。

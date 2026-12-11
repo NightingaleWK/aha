@@ -79,7 +79,7 @@ Windows默认 `%LOCALAPPDATA%\aha`，Linux默认 `${XDG_DATA_HOME:-~/.local/shar
 
 ## 开发与检查
 
-修改前阅读 [后端规范](.trellis/spec/backend/index.md)、[前端规范](.trellis/spec/frontend/index.md) 和 [思考指南](.trellis/spec/guides/index.md)。Python3.12+；SQLite须通过运行时门禁。使用任务隔离环境，避免修改系统或工具bundled依赖：
+项目使用 OpenSpec 管理开发变更。新需求和跨客户端续办从[开发工作流](docs/development/workflow.md)开始。修改前阅读相关[正式规范](openspec/specs/)和[工程与验收约定](docs/development/engineering.md)。Python3.12+；SQLite须通过运行时门禁。使用任务隔离环境，避免修改系统或工具bundled依赖：
 
 ```bash
 python -m venv .venv
@@ -92,6 +92,7 @@ python -m venv .venv
 node --check src/aha/web/app.js
 node --check src/aha/web/form-controls.js
 node --check src/aha/web/time-range-picker.js
+node --check src/aha/web/quota-cycles.js
 node --test tests/web_state.test.cjs
 ```
 
@@ -106,7 +107,7 @@ Windows使用 `.venv\Scripts\python.exe`。开发/测试必须指定隔离data-d
 .venv/bin/python scripts/benchmark_ledger.py --rows 1000000 --seed 20261028 --data-dir .aha-data/bench/1m --output .aha-data/bench/1m.json --query-only --sync-samples 100 --sync-added 10000 --sync-revised 1000
 ```
 
-千万条将 rows 改为 10000000，并使用另一新目录。fast-seed只加速夹具准备，之后恢复生产索引/参数；query-only从新进程按正常配置测量。默认预热10次/采样100次，含首/中/深游标、月/年统计、固定10000条来源窗口、内存与EXPLAIN。进程冷启动保留操作系统磁盘缓存，不做全机缓存清理；结果必须注明存储和运行时，不能用tmpfs或小样本代替目标Windows实测。本轮具体结果记录在任务verification.md。
+千万条将 rows 改为 10000000，并使用另一新目录。fast-seed只加速夹具准备，之后恢复生产索引/参数；query-only从新进程按正常配置测量。默认预热10次/采样100次，含首/中/深游标、月/年统计、固定10000条来源窗口、内存与EXPLAIN。进程冷启动保留操作系统磁盘缓存，不做全机缓存清理；结果必须注明存储和运行时，不能用tmpfs或小样本代替目标Windows实测。既有规模实验的报告和数据可从[历史任务索引](docs/development/migration.md)取回。
 
 ## Windows 原生构建
 
@@ -127,7 +128,7 @@ $BuildPython = Join-Path $BuildRoot 'venv\Scripts\python.exe'
 
 `--python-exe` 可显式指定隔离环境解释器，缺省使用当前解释器；`--source-root` 可指定源码根目录，缺省为构建脚本所在项目。入口会检查所选解释器为 64 位 Windows 隔离环境和修复版SQLite，并写runtime-versions.json，再安装固定构建依赖并采集许可证。已有的 `scripts/build_windows.ps1` 保留为兼容入口；无需为使用它改变执行策略。
 
-便携成品在 `release\portable\aha.exe`。脚本输出 EXE 路径与 SHA-256；构建成功本身不代表通过业务验收。每版独立验证 Directory/OneFile 的原生程序、HTTP、资源、统计、备份和退出。首次发布完成本机全面验收，后续涉及历史材料兼容时检查旧包原字节及适用的 Excel 和打印专项，涉及托盘/启动退出时补相关交互，运行时和构建环境变化时重新全面验收，具体见 [发布合同](.trellis/spec/backend/release-contract.md)。构建脚本采集实际 CPython、zstandard、zstd 和 PyInstaller 的许可证原文及指纹并内置在成品中，启动后通过页面底部“开源说明”查看。
+便携成品在 `release\portable\aha.exe`。脚本输出 EXE 路径与 SHA-256；构建成功本身不代表通过业务验收。每版独立验证 Directory/OneFile 的原生程序、HTTP、资源、统计、备份和退出。首次发布完成本机全面验收，后续涉及历史材料兼容时检查旧包原字节及适用的 Excel 和打印专项，涉及托盘/启动退出时补相关交互，运行时和构建环境变化时重新全面验收，具体见 [发布合同](docs/development/guides/release-contract.md)。构建脚本采集实际 CPython、zstandard、zstd 和 PyInstaller 的许可证原文及指纹并内置在成品中，启动后通过页面底部“开源说明”查看。
 
 ## 数据解释依据
 

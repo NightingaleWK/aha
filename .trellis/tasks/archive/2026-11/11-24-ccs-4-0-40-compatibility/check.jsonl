@@ -1,3 +1,0 @@
-{"file":".trellis/spec/backend/ccs-source-compatibility.md","reason":"复核本轮 SQLite 兼容结论与现有来源契约"}
-{"file":".trellis/spec/backend/delivery-and-cleanup.md","reason":"复核桌面启动、独立资料及安全清理证据"}
-{"file":".trellis/spec/backend/release-contract.md","reason":"核对公开版本、累计变动及发版判断"}
